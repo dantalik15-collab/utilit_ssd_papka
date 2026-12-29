@@ -7,6 +7,8 @@ use windows::Win32::{
     System::{IO::*, Threading::*},
 };
 
+pub(super) const CHANGED: &str = "tree changed";
+
 struct Storage {
     io: OVERLAPPED,
     data: [u32; 4096],
@@ -79,16 +81,16 @@ impl Watch {
                     )
                 }
                 .map_err(|_| "watch completion failed")?;
-                if bytes == 0 {
+                if !(12..=16384).contains(&bytes) {
                     return Err("watch buffer lost");
                 }
                 #[cfg(test)]
-                if bytes >= 12 {
+                {
                     // Only inspect the fixed header in the temporary test tree.
                     let action = unsafe { (*self.pending).data[1] };
                     eprintln!("LAB_NOTIFY bytes={bytes} action={action}");
                 }
-                Err("tree changed")
+                Err(CHANGED)
             }
             _ => Err("watch event failed"),
         }

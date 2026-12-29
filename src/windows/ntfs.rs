@@ -303,10 +303,7 @@ mod tests {
         if std::env::var("FOLDER_METER_CHECK_RUNNER_VOLUME").as_deref() != Ok("1") {
             return;
         }
-        assert!(
-            env!("CARGO_MANIFEST_DIR").starts_with(r"D:\")
-                || env!("CARGO_MANIFEST_DIR").starts_with("D:")
-        );
+        assert!(env!("CARGO_MANIFEST_DIR").starts_with(r"D:\"));
         let (target, root) = lab_root().expect("runner volume check");
         assert_eq!(device().unwrap(), target);
         identify(&root, true).unwrap();

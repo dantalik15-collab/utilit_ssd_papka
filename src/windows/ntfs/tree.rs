@@ -205,7 +205,7 @@ struct Session<'a> {
     watch: Watch,
     started: Instant,
     target: Option<&'a str>,
-    cache: Cache<3>,
+    cache: Option<Cache<3>>,
 }
 impl<'a> Session<'a> {
     fn start(root: &'a Owned, target: Option<&'a str>) -> Check<Self> {
@@ -227,7 +227,7 @@ impl<'a> Session<'a> {
             watch,
             started,
             target,
-            cache: Cache::default(),
+            cache: Some(Cache::default()),
         };
         s.boundary()?;
         Ok(s)
@@ -253,10 +253,14 @@ impl<'a> Session<'a> {
         self.boundary()
     }
     fn read(&mut self, ready: impl FnMut(usize, Reading)) -> Check<([Reading; 3], bool)> {
+        // An error at any point permanently revokes this session, even if a
+        // directory later reappears under its old name.
+        let mut cache = self.cache.take().ok_or("session revoked")?;
         self.publishable()?;
         let start = self.started.elapsed();
-        if let Some(rows) = self.cache.get(start, true) {
+        if let Some(rows) = cache.get(start, true) {
             self.publishable()?;
+            self.cache = Some(cache);
             return Ok((rows, true));
         }
         let mut branches = [None, None, None];
@@ -276,9 +280,43 @@ impl<'a> Session<'a> {
             ready,
         )?;
         self.publishable()?;
-        self.cache.save(start, rows);
+        cache.save(start, rows);
+        self.cache = Some(cache);
         Ok((rows, false))
     }
+}
+
+// Retry only a reported change during a cold calculation. Do not retry
+// loss of observation, identity mismatch, access errors or cache validation.
+fn cold<'a>(
+    root: &'a Owned,
+    target: Option<&'a str>,
+    mut emit: impl FnMut(Option<(usize, Reading)>),
+) -> Check<(Session<'a>, [Reading; 3])> {
+    let mut session = Session::start(root, target)?;
+    let start = session.started;
+    let original = (session.root_id, session.volume, session.lab.id);
+    for pass in 0..=1 {
+        match session.read(|slot, row| emit(Some((slot, row)))) {
+            Ok((rows, false)) => return Ok((session, rows)),
+            Ok((_, true)) => return Err("unexpected cache hit"),
+            Err(super::watch::CHANGED) if pass == 0 => {
+                emit(None);
+                drop(session);
+                std::thread::sleep(Duration::from_millis(150));
+                if start.elapsed() >= Duration::from_secs(12) {
+                    return Err("lab deadline");
+                }
+                session = Session::start(root, target)?;
+                session.started = start;
+                if original != (session.root_id, session.volume, session.lab.id) {
+                    return Err("lab replaced");
+                }
+            }
+            Err(reason) => return Err(reason),
+        }
+    }
+    Err("unstable tree")
 }
 
 pub fn measure() -> Check<[Reading; 3]> {
@@ -287,8 +325,13 @@ pub fn measure() -> Check<[Reading; 3]> {
         .map_err(|_| "background priority")?;
     let started = Instant::now();
     let (target, root) = lab_root()?;
-    let mut session = Session::start(&root, Some(&target))?;
-    let (rows, _) = session.read(|i, r| {
+    let (mut session, rows) = cold(&root, Some(&target), |event| {
+        let Some((i, r)) = event else {
+            println!(
+                "Дерево изменилось. Предварительные числа отозваны, выполняется один новый расчёт."
+            );
+            return;
+        };
         let text = match r.size {
             Size::Complete(n) => format!("{} ({n} B)", format_bytes(n, Language::Ru)),
             Size::Partial(n) => format!("частично, учтено {n} Б, пропусков {}", r.skipped),
@@ -308,6 +351,7 @@ pub fn measure() -> Check<[Reading; 3]> {
         );
     }
     session.publishable()?;
+    drop(session);
     println!("Снимок завершён. Дальнейшие изменения не отслеживаются.");
     Ok(rows)
 }
@@ -419,15 +463,19 @@ mod tests {
         let mut first = Vec::new();
         let mut all = Vec::new();
         let mut warm = Vec::new();
+        let mut retries = 0;
         for _ in 0..samples {
             let start = Instant::now();
-            let mut session = Session::start(&root, None).unwrap();
             let mut order = Vec::with_capacity(3);
-            let (rows, cached) = session
-                .read(|i, _| order.push((i, start.elapsed())))
-                .unwrap();
+            let (mut session, rows) = cold(&root, None, |event| match event {
+                Some((i, _)) => order.push((i, start.elapsed())),
+                None => {
+                    order.clear();
+                    retries += 1;
+                }
+            })
+            .unwrap();
             let elapsed = start.elapsed();
-            assert!(!cached);
             assert_eq!(
                 rows.map(|r| r.size),
                 [
@@ -446,6 +494,10 @@ mod tests {
             first.push(order[0].1);
             all.push(elapsed);
         }
+        println!(
+            "LAB_BATCH retries={retries} first_run_ns={}",
+            first[0].as_nanos()
+        );
         for (stage, mut times) in [("first", first), ("all", all), ("warm", warm)] {
             times.sort_unstable();
             let p = |rank: usize| times[(rank * times.len()).div_ceil(100) - 1].as_nanos();
@@ -467,8 +519,7 @@ mod tests {
         let path = sub.join("mutable.bin");
         f.write(path.clone(), 4096);
         let root = f.handle();
-        let mut session = Session::start(&root, None).unwrap();
-        let _ = session.read(|_, _| {}).unwrap();
+        let (mut session, _) = cold(&root, None, |_| {}).unwrap();
         let mut file = OpenOptions::new().append(true).open(path).unwrap();
         file.write_all(&[1; 8192]).unwrap();
         drop(file);
@@ -487,14 +538,17 @@ mod tests {
     fn native_renamed_root_rejects_cached_sizes() {
         let f = Fixture::create("rename");
         let root = f.handle();
-        let mut session = Session::start(&root, None).unwrap();
-        let _ = session.read(|_, _| {}).unwrap();
+        let (mut session, _) = cold(&root, None, |_| {}).unwrap();
         let lab = f.root.join(LAB);
         let other = f.root.join("moved");
         fs::rename(&lab, &other).unwrap();
         let invalid = session.read(|_, _| panic!("published moved root"));
         fs::rename(&other, &lab).unwrap();
         assert!(invalid.is_err());
+        assert_eq!(
+            session.read(|_, _| panic!("reused revoked session")),
+            Err("session revoked")
+        );
     }
 
     #[test]
