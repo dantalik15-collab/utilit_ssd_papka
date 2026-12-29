@@ -5,6 +5,9 @@ mod common;
 #[cfg(windows)]
 #[path = "../windows/ntfs.rs"]
 mod ntfs;
+#[cfg(windows)]
+#[path = "../windows/volume.rs"]
+mod volume;
 
 #[cfg(windows)]
 fn main() -> std::process::ExitCode {

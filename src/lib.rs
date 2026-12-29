@@ -2,6 +2,7 @@
 //! never to screen positions. Viewport changes need no recalculation.
 #![forbid(unsafe_code)]
 
+pub mod binding;
 pub mod records;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

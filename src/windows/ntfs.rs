@@ -1,44 +1,23 @@
 use crate::common::{Check, Owned};
+use crate::volume::device;
 use folder_meter::records::{self, Entry};
 use windows::{
     Wdk::{Foundation::OBJECT_ATTRIBUTES, Storage::FileSystem as nt},
     Win32::{Foundation::*, Storage::FileSystem::*, System::IO::IO_STATUS_BLOCK},
-    core::{PWSTR, w},
+    core::PWSTR,
 };
 
 const _: () = {
+    assert!(std::mem::offset_of!(FILE_ID_EXTD_DIR_INFO, ChangeTime) == records::CHANGE);
+    assert!(std::mem::offset_of!(FILE_ID_EXTD_DIR_INFO, EndOfFile) == records::EOF);
+    assert!(std::mem::offset_of!(FILE_ID_EXTD_DIR_INFO, AllocationSize) == records::ALLOC);
+    assert!(std::mem::offset_of!(FILE_ID_EXTD_DIR_INFO, ReparsePointTag) == records::TAG);
     assert!(std::mem::offset_of!(FILE_ID_EXTD_DIR_INFO, FileName) == records::NAME);
     assert!(std::mem::offset_of!(FILE_ID_EXTD_DIR_INFO, FileAttributes) == records::ATTR);
     assert!(std::mem::offset_of!(FILE_ID_EXTD_DIR_INFO, FileId) == records::ID);
 };
 const LAB: &str = "FolderMeterLab";
 const SAMPLE: &str = "sample.bin";
-
-fn device() -> Check<String> {
-    let mut buf = [0u16; 512];
-    // SAFETY: literal terminated device name and writable output buffer.
-    let len = unsafe { QueryDosDeviceW(w!("D:"), Some(&mut buf)) } as usize;
-    let first = buf
-        .get(..len)
-        .and_then(|b| b.split(|x| *x == 0).next())
-        .ok_or("device")?;
-    let path = String::from_utf16(first).map_err(|_| "device encoding")?;
-    let digits = path
-        .strip_prefix(r"\Device\HarddiskVolume")
-        .ok_or("not local")?;
-    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return Err("unknown volume");
-    }
-    // Check the already classified target, not a second resolution of D:.
-    let root: Vec<_> = format!("\\\\?\\GLOBALROOT{path}\\\0")
-        .encode_utf16()
-        .collect();
-    // SAFETY: the target contains only the validated device prefix and digits.
-    if unsafe { GetDriveTypeW(windows::core::PCWSTR(root.as_ptr())) } != 3 {
-        return Err("not fixed");
-    }
-    Ok(path)
-}
 
 fn open(parent: Option<&Owned>, name: &str, directory: bool) -> Check<Owned> {
     if parent.is_some() && !matches!((name, directory), (LAB, true) | (SAMPLE, false)) {
@@ -118,11 +97,12 @@ macro_rules! info {
 fn identify(h: &Owned, dir: bool) -> Check<FILE_ID_INFO> {
     let attrs = info!(h, FileAttributeTagInfo, FILE_ATTRIBUTE_TAG_INFO);
     let id = info!(h, FileIdInfo, FILE_ID_INFO);
-    let e = Entry {
-        id: id.FileId.Identifier,
-        attrs: attrs.FileAttributes,
-    };
-    if !e.allowed(dir) || attrs.ReparseTag != 0 {
+    if !records::allowed_object(
+        attrs.FileAttributes,
+        attrs.ReparseTag,
+        id.FileId.Identifier,
+        dir,
+    ) {
         return Err("unsupported attributes");
     }
     Ok(id)
@@ -186,22 +166,70 @@ pub fn sample() -> Check<u64> {
     if fs[..5] != [78, 84, 70, 83, 0] {
         return Err("NTFS required");
     }
-    let vol = identify(&root, true)?.VolumeSerialNumber;
-    let lab = lookup(&root, LAB, true)?;
-    let folder = open(Some(&root), LAB, true)?;
-    verify(&root, &folder, LAB, true, vol, lab)?;
+    let bytes = measure_lab(&root)?;
+    if device()? != target {
+        return Err("drive changed");
+    }
+    Ok(bytes)
+}
+fn measure_lab(root: &Owned) -> Check<u64> {
+    let vol = identify(root, true)?.VolumeSerialNumber;
+    let lab = lookup(root, LAB, true)?;
+    let folder = open(Some(root), LAB, true)?;
+    verify(root, &folder, LAB, true, vol, lab)?;
     let file = lookup(&folder, SAMPLE, false)?;
-    verify(&root, &folder, LAB, true, vol, lab)?;
+    verify(root, &folder, LAB, true, vol, lab)?;
     let h = open(Some(&folder), SAMPLE, false)?;
     verify(&folder, &h, SAMPLE, false, vol, file)?;
+    let basic = info!(h, FileBasicInfo, FILE_BASIC_INFO);
     let stat = info!(h, FileStandardInfo, FILE_STANDARD_INFO);
+    if !file.matches_file(basic.ChangeTime, stat.EndOfFile, stat.AllocationSize) {
+        return Err("file changed before measurement");
+    }
     if stat.DeletePending != 0 || stat.Directory != 0 || stat.NumberOfLinks != 1 {
         return Err("not a stable single file");
     }
     verify(&folder, &h, SAMPLE, false, vol, file)?;
-    verify(&root, &folder, LAB, true, vol, lab)?;
-    if device()? != target {
-        return Err("drive changed");
+    verify(root, &folder, LAB, true, vol, lab)?;
+    let current = info!(h, FileStandardInfo, FILE_STANDARD_INFO);
+    let end = info!(h, FileBasicInfo, FILE_BASIC_INFO);
+    if current != stat
+        || end.ChangeTime != basic.ChangeTime
+        || end.FileAttributes != basic.FileAttributes
+    {
+        return Err("file changed during measurement");
     }
     u64::try_from(stat.AllocationSize).map_err(|_| "invalid size")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{fs::OpenOptions, os::windows::fs::OpenOptionsExt};
+    #[test]
+    fn native_relative_open_on_checkout_fixture() {
+        // Only the checkout fixture. Does not use D:, Explorer or a user-supplied path.
+        let root = OpenOptions::new()
+            .access_mode((FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE).0)
+            .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE).0)
+            .custom_flags(
+                (FILE_FLAG_BACKUP_SEMANTICS
+                    | FILE_FLAG_OPEN_REPARSE_POINT
+                    | FILE_FLAG_OPEN_NO_RECALL)
+                    .0,
+            )
+            .open(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/lab"))
+            .unwrap();
+        use std::os::windows::io::IntoRawHandle;
+        let root = Owned(HANDLE(root.into_raw_handle()));
+        let bytes = measure_lab(&root).expect("native test fixture was rejected");
+        let entry = lookup(&root, LAB, true).unwrap();
+        let lab = open(Some(&root), LAB, true).unwrap();
+        assert_eq!(identify(&lab, true).unwrap().FileId.Identifier, entry.id);
+        let sample = lookup(&lab, SAMPLE, false).unwrap();
+        assert_eq!(bytes, sample.allocated as u64);
+        assert!(lookup(&lab, SAMPLE, true).is_err());
+        assert!(open(Some(&lab), "wrong.bin", false).is_err());
+        assert!(open(Some(&lab), SAMPLE, true).is_err());
+    }
 }

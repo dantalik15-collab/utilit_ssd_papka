@@ -1,19 +1,37 @@
 //! Safe decoder for FileIdExtdDirectoryInfo on Windows x64.
 //! The Windows adapter verifies offsets against windows-rs at compile time.
 pub const NAME: usize = 88;
+pub const CHANGE: usize = 32;
+pub const EOF: usize = 40;
+pub const ALLOC: usize = 48;
 pub const ATTR: usize = 56;
+pub const TAG: usize = 68;
 pub const ID: usize = 72;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Entry {
     pub id: [u8; 16],
     pub attrs: u32,
+    pub tag: u32,
+    pub change: i64,
+    pub logical: i64,
+    pub allocated: i64,
 }
 impl Entry {
     pub fn allowed(&self, directory: bool) -> bool {
-        // sparse, reparse, compressed, offline, encrypted, recall on open/data
-        const EXCLUDED: u32 = 0x200 | 0x400 | 0x800 | 0x1000 | 0x4000 | 0x40000 | 0x400000;
-        self.attrs & EXCLUDED == 0 && (self.attrs & 0x10 != 0) == directory && self.id != [0; 16]
+        allowed_object(self.attrs, self.tag, self.id, directory)
+            && self.allocated >= 0
+            && self.logical >= 0
     }
+    pub fn matches_file(&self, change: i64, logical: i64, allocated: i64) -> bool {
+        self.allowed(false)
+            && self.change == change
+            && self.logical == logical
+            && self.allocated == allocated
+    }
+}
+pub fn allowed_object(attrs: u32, tag: u32, id: [u8; 16], directory: bool) -> bool {
+    const EXCLUDED: u32 = 0x200 | 0x400 | 0x800 | 0x1000 | 0x4000 | 0x40000 | 0x400000;
+    attrs & EXCLUDED == 0 && (attrs & 0x10 != 0) == directory && id != [0; 16] && tag == 0
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -24,6 +42,7 @@ pub fn find(mut page: &[u8], name: &[u16]) -> Result<Option<Entry>, InvalidRecor
     loop {
         let header = page.get(..NAME).ok_or(InvalidRecord)?;
         let word = |i: usize| u32::from_le_bytes(header[i..i + 4].try_into().unwrap());
+        let large = |i: usize| i64::from_le_bytes(header[i..i + 8].try_into().unwrap());
         let next = word(0) as usize;
         let len = word(ATTR + 4) as usize;
         if len == 0 || len > 510 || !len.is_multiple_of(2) {
@@ -43,6 +62,10 @@ pub fn find(mut page: &[u8], name: &[u16]) -> Result<Option<Entry>, InvalidRecor
             matched = Some(Entry {
                 id: header[ID..NAME].try_into().unwrap(),
                 attrs: word(ATTR),
+                tag: word(TAG),
+                change: large(CHANGE),
+                logical: large(EOF),
+                allocated: large(ALLOC),
             });
         }
         if next == 0 {
@@ -102,6 +125,46 @@ mod tests {
         for n in [0x200, 0x400, 0x800, 0x1000, 0x4000, 0x40000, 0x400000] {
             e.attrs = 0x10 | n;
             assert!(!e.allowed(true));
+        }
+    }
+}
+
+#[cfg(test)]
+mod metadata_tests {
+    use super::*;
+    #[test]
+    fn stable_id_does_not_imply_stable_size() {
+        let mut bytes = [0u8; 96];
+        bytes[60] = 2;
+        bytes[72] = 9;
+        bytes[88] = b'A';
+        bytes[32..40].copy_from_slice(&123i64.to_le_bytes());
+        bytes[40..48].copy_from_slice(&511i64.to_le_bytes());
+        bytes[48..56].copy_from_slice(&4096i64.to_le_bytes());
+        let e = find(&bytes, &[65]).unwrap().unwrap();
+        assert!(e.matches_file(123, 511, 4096));
+        for (t, n, a) in [(124, 511, 4096), (123, 512, 4096), (123, 511, 8192)] {
+            assert!(!e.matches_file(t, n, a));
+        }
+    }
+    #[test]
+    fn reject_inconsistent_flags_and_corrupt_sizes() {
+        let e = Entry {
+            id: [1; 16],
+            attrs: 0x80,
+            tag: 0,
+            change: 1,
+            logical: 12,
+            allocated: 0,
+        };
+        assert!(e.matches_file(1, 12, 0)); // resident data
+        for wrong in [
+            Entry { tag: 1, ..e },
+            Entry { id: [0; 16], ..e },
+            Entry { logical: -1, ..e },
+            Entry { allocated: -1, ..e },
+        ] {
+            assert!(!wrong.allowed(false));
         }
     }
 }

@@ -1,14 +1,25 @@
-use crate::common::{Check, Owned};
+use crate::{
+    common::{Check, Owned},
+    shell, volume,
+};
+pub use folder_meter::binding::NAMES;
+use folder_meter::binding::{self, Bounds, Header, Layout, Row};
+use std::time::Instant;
 use windows::{
     Win32::{
         Foundation::*,
-        System::{Com::*, SystemInformation::GetWindowsDirectoryW, Threading::*, Variant::VARIANT},
+        Security::*,
+        System::{
+            Com::*,
+            SystemInformation::GetWindowsDirectoryW,
+            Threading::*,
+            Variant::{VARIANT, VT_BSTR},
+        },
         UI::{Accessibility::*, HiDpi::*, WindowsAndMessaging::*},
     },
     core::PWSTR,
 };
 
-pub const NAMES: [&str; 3] = ["FM-Codex", "FM-Dis", "FM-DXF"];
 struct Apartment;
 impl Drop for Apartment {
     fn drop(&mut self) {
@@ -16,7 +27,48 @@ impl Drop for Apartment {
         unsafe { CoUninitialize() }
     }
 }
-fn foreground() -> Check<(HWND, u32, RECT)> {
+fn logon(process: HANDLE) -> Check<(LUID, u32)> {
+    // SAFETY: two fixed-size token queries into matching output structures.
+    unsafe {
+        let mut token = HANDLE::default();
+        OpenProcessToken(process, TOKEN_QUERY, &mut token).map_err(|_| "process token")?;
+        let token = Owned(token);
+        let mut stats = TOKEN_STATISTICS::default();
+        let mut len = 0;
+        GetTokenInformation(
+            token.0,
+            TokenStatistics,
+            Some((&raw mut stats).cast()),
+            size_of_val(&stats) as u32,
+            &mut len,
+        )
+        .map_err(|_| "token statistics")?;
+        if len as usize != size_of_val(&stats) {
+            return Err("invalid token statistics");
+        }
+        let mut session = 0u32;
+        GetTokenInformation(
+            token.0,
+            TokenSessionId,
+            Some((&raw mut session).cast()),
+            4,
+            &mut len,
+        )
+        .map_err(|_| "token session")?;
+        if len != 4 {
+            return Err("invalid token session");
+        }
+        Ok((stats.AuthenticationId, session))
+    }
+}
+#[derive(Clone, Copy, PartialEq)]
+struct Target {
+    window: HWND,
+    pid: u32,
+    rect: RECT,
+    born: FILETIME,
+}
+fn foreground() -> Check<(Target, Owned)> {
     // SAFETY: synchronous window queries into local buffers. Keep a process
     // handle while checking its image. No window messages are sent by us.
     unsafe {
@@ -63,90 +115,143 @@ fn foreground() -> Check<(HWND, u32, RECT)> {
         }
         let mut bounds = RECT::default();
         GetWindowRect(h, &mut bounds).map_err(|_| "window bounds")?;
-        Ok((h, pid, bounds))
+        if logon(process.0)? != logon(GetCurrentProcess())? {
+            return Err("different logon or session");
+        }
+        let mut born = FILETIME::default();
+        GetProcessTimes(
+            process.0,
+            &mut born,
+            &mut FILETIME::default(),
+            &mut FILETIME::default(),
+            &mut FILETIME::default(),
+        )
+        .map_err(|_| "process lifetime")?;
+        Ok((
+            Target {
+                window: h,
+                pid,
+                rect: bounds,
+                born,
+            },
+            process,
+        ))
     }
 }
-fn snapshot(api: &IUIAutomation2, (h, pid, window): (HWND, u32, RECT)) -> Check<[RECT; 3]> {
-    // SAFETY: all COM interfaces stay on their initializing MTA thread. All
-    // results are fallible. Only fixed lab labels can leave this process.
+fn name(item: &IUIAutomationElement) -> Check<String> {
+    // SAFETY: the cached variant owns its BSTR for the duration of this call.
+    // UIA's default empty string for unsupported properties is not evidence.
     unsafe {
-        let root = api.ElementFromHandle(h).map_err(|_| "UIA root")?;
-        let collect = |kind: UIA_CONTROLTYPE_ID| -> Check<Vec<(String, RECT)>> {
-            let filter = api
-                .CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(kind.0))
-                .map_err(|_| "filter")?;
-            let items = root
-                .FindAll(TreeScope_Descendants, &filter)
-                .map_err(|_| "UIA query")?;
-            let count = items.Length().map_err(|_| "item count")?;
-            if !(1..=32).contains(&count) {
-                return Err("expected small test view");
-            }
-            let mut list = Vec::new();
-            for i in 0..count {
-                let item = items.GetElement(i).map_err(|_| "element")?;
-                if item
-                    .CurrentIsOffscreen()
-                    .map_err(|_| "visibility")?
-                    .as_bool()
-                {
-                    continue;
-                }
-                if item.CurrentProcessId().map_err(|_| "element process")? as u32 != pid {
-                    return Err("foreign element");
-                }
-                let name = String::from_utf16(&item.CurrentName().map_err(|_| "element name")?)
-                    .map_err(|_| "name encoding")?;
-                let rect = item.CurrentBoundingRectangle().map_err(|_| "bounds")?;
-                if rect.left >= rect.right
-                    || rect.top >= rect.bottom
-                    || rect.left < window.left
-                    || rect.right > window.right
-                    || rect.top < window.top
-                    || rect.bottom > window.bottom
-                {
-                    return Err("invalid or clipped element");
-                }
-                list.push((name, rect));
-            }
-            Ok(list)
-        };
-        let headers = collect(UIA_HeaderItemControlTypeId)?;
-        let mut sizes = headers
-            .iter()
-            .filter(|(s, _)| matches!(s.as_str(), "Size" | "Размер"));
-        let &(_, col) = sizes.next().ok_or("size column missing")?;
-        if sizes.next().is_some() {
-            return Err("ambiguous size header");
+        let value = item
+            .GetCachedPropertyValueEx(UIA_NamePropertyId, true)
+            .map_err(|_| "cached Name")?;
+        let inner = &value.Anonymous.Anonymous;
+        if inner.vt != VT_BSTR {
+            return Err("Name unavailable");
         }
-        let rows = collect(UIA_ListItemControlTypeId)?;
-        let mut result = [RECT::default(); 3];
-        for (i, key) in NAMES.iter().enumerate() {
-            let mut matches = rows.iter().filter(|(s, _)| s == key);
-            let &(_, r) = matches.next().ok_or("missing lab row")?;
-            if matches.next().is_some()
-                || r.top < col.bottom
-                || r.left > col.left
-                || r.right < col.right
-                || result[..i]
-                    .iter()
-                    .any(|a| a.top < r.bottom && r.top < a.bottom)
-            {
-                return Err("ambiguous or overlapping rows");
-            }
-            result[i] = RECT {
-                left: col.left,
-                right: col.right,
-                top: r.top,
-                bottom: r.bottom,
-            };
+        let text = &inner.Anonymous.bstrVal;
+        if text.len() > 256 {
+            return Err("oversized Name");
         }
-        Ok(result)
+        String::from_utf16(text).map_err(|_| "name encoding")
     }
 }
-
-pub fn measure() -> Check<[RECT; 3]> {
-    // SAFETY: isolated worker thread, fresh apartment, no window ownership.
+fn bounds(item: &IUIAutomationElement, pid: u32) -> Check<Bounds> {
+    // SAFETY: reads only requested, cached properties on this MTA.
+    unsafe {
+        if item.CachedProcessId().map_err(|_| "cached PID")? as u32 != pid
+            || item
+                .CachedIsOffscreen()
+                .map_err(|_| "cached visibility")?
+                .as_bool()
+        {
+            return Err("foreign or offscreen element");
+        }
+        let r = item
+            .CachedBoundingRectangle()
+            .map_err(|_| "cached bounds")?;
+        Ok(Bounds {
+            left: r.left,
+            top: r.top,
+            right: r.right,
+            bottom: r.bottom,
+        })
+    }
+}
+fn snapshot(api: &IUIAutomation2, view: isize, pid: u32) -> Check<Layout> {
+    // SAFETY: scoped to the visible Shell view; no desktop search, live
+    // element references, input actions or calls to file handlers.
+    unsafe {
+        let root = api
+            .ElementFromHandle(HWND(view as *mut _))
+            .map_err(|_| "UIA view")?;
+        let collect =
+            |kind: UIA_CONTROLTYPE_ID, children: bool| -> Check<Vec<IUIAutomationElement>> {
+                let filter = api
+                    .CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(kind.0))
+                    .map_err(|_| "filter")?;
+                let cache = api.CreateCacheRequest().map_err(|_| "UIA cache")?;
+                for property in [
+                    UIA_NamePropertyId,
+                    UIA_ProcessIdPropertyId,
+                    UIA_BoundingRectanglePropertyId,
+                    UIA_IsOffscreenPropertyId,
+                    UIA_AutomationIdPropertyId,
+                ] {
+                    cache.AddProperty(property).map_err(|_| "cache property")?;
+                }
+                cache
+                    .SetAutomationElementMode(AutomationElementMode_None)
+                    .map_err(|_| "cache-only mode")?;
+                if children {
+                    cache
+                        .SetTreeScope(TreeScope(TreeScope_Element.0 | TreeScope_Children.0))
+                        .map_err(|_| "cache scope")?;
+                }
+                let items = root
+                    .FindAllBuildCache(TreeScope_Descendants, &filter, &cache)
+                    .map_err(|_| "UIA query")?;
+                let n = items.Length().map_err(|_| "count")?;
+                if !(1..=32).contains(&n) {
+                    return Err("element budget");
+                }
+                (0..n)
+                    .map(|i| items.GetElement(i).map_err(|_| "cached element"))
+                    .collect()
+            };
+        let mut headers = Vec::new();
+        for item in collect(UIA_HeaderItemControlTypeId, false)? {
+            headers.push(Header {
+                rect: bounds(&item, pid)?,
+                size_label: matches!(name(&item)?.as_str(), "Size" | "Размер"),
+            });
+        }
+        let mut rows = Vec::new();
+        for row in collect(UIA_ListItemControlTypeId, true)? {
+            let mut sizes = Vec::new();
+            let children = row.GetCachedChildren().map_err(|_| "no cell data")?;
+            let n = children.Length().map_err(|_| "child count")?;
+            if !(1..=32).contains(&n) {
+                return Err("cell budget");
+            }
+            for i in 0..n {
+                let item = children.GetElement(i).map_err(|_| "cached cell")?;
+                let key = item.CachedAutomationId().map_err(|_| "cell identity")?;
+                if key.iter().copied().eq("System.Size".encode_utf16()) {
+                    sizes.push((bounds(&item, pid)?, name(&item)?.is_empty()));
+                }
+            }
+            rows.push(Row {
+                name: name(&row)?,
+                rect: bounds(&row, pid)?,
+                sizes,
+            });
+        }
+        Ok(Layout { headers, rows })
+    }
+}
+pub fn measure() -> Check<[Bounds; 3]> {
+    // SAFETY: separate MTA thread. COM interfaces drop before the guard.
     unsafe {
         if SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
             .0
@@ -159,8 +264,8 @@ pub fn measure() -> Check<[RECT; 3]> {
             .map_err(|_| "COM")?;
     }
     let _guard = Apartment;
-    let initial = foreground()?;
-    // SAFETY: local UIAutomation in the initialized apartment.
+    let (initial, _process) = foreground()?;
+    let target = volume::device()?;
     let api: IUIAutomation2 =
         unsafe { CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER) }
             .map_err(|_| "UIAutomation")?;
@@ -170,9 +275,24 @@ pub fn measure() -> Check<[RECT; 3]> {
         api.SetTransactionTimeout(500)
             .map_err(|_| "transaction timeout")?;
     }
-    let first = snapshot(&api, initial)?;
-    if foreground()? != initial || snapshot(&api, initial)? != first || foreground()? != initial {
-        return Err("unstable view");
+    let started = Instant::now();
+    let check = || -> Check<()> {
+        if started.elapsed() >= binding::MAX_AGE || foreground()?.0 != initial {
+            return Err("foreground changed or geometry expired");
+        }
+        Ok(())
+    };
+    let first = shell::sample(initial.window.0 as isize, initial.pid)?;
+    check()?;
+    let a = snapshot(&api, first.view, initial.pid)?;
+    binding::bind(&first, &a)?;
+    check()?;
+    let b = snapshot(&api, first.view, initial.pid)?;
+    check()?;
+    let last = shell::sample(initial.window.0 as isize, initial.pid)?;
+    if volume::device()? != target {
+        return Err("drive changed");
     }
-    Ok(first)
+    check()?;
+    binding::confirm(&first, &last, &a, &b, started.elapsed())
 }

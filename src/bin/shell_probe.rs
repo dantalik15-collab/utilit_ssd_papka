@@ -5,6 +5,12 @@ mod common;
 #[cfg(windows)]
 #[path = "../windows/explorer.rs"]
 mod explorer;
+#[cfg(windows)]
+#[path = "../windows/shell.rs"]
+mod shell;
+#[cfg(windows)]
+#[path = "../windows/volume.rs"]
+mod volume;
 
 #[cfg(windows)]
 fn main() -> std::process::ExitCode {
