@@ -1,5 +1,5 @@
 //! Standalone demo or immutable lab report. No I/O in the UI thread.
-use folder_meter::binding::NAMES;
+use folder_meter::snapshot::{Folder, Snapshot};
 use folder_meter::{Language, Level, Size, format_bytes};
 use std::cell::{Cell, OnceCell};
 use windows::{
@@ -34,49 +34,83 @@ struct View {
     light: bool,
     report: bool,
 }
+const PAGE: usize = 3;
 struct Prepared {
     level: Level,
-    labels: [String; 3],
+    labels: Vec<String>,
 }
 impl Prepared {
-    fn new(rows: &[(&str, u128); 3]) -> Option<Self> {
-        let mut level = Level::try_new(1, rows.len(), 1024)?;
-        for (i, &(_, size)) in rows.iter().enumerate() {
-            level.accept(level.ticket(i)?, Size::Complete(size));
+    fn new(sizes: impl ExactSizeIterator<Item = u128>) -> Option<Self> {
+        let mut level = Level::try_new(1, sizes.len(), 256 * 1024)?;
+        let mut labels = Vec::with_capacity(sizes.len());
+        for (i, size) in sizes.enumerate() {
+            if !level.accept(level.ticket(i)?, Size::Complete(size)) {
+                return None;
+            }
+            labels.push(format_bytes(size, Language::Ru));
         }
-        Some(Self {
-            level,
-            labels: rows.map(|(_, size)| format_bytes(size, Language::Ru)),
-        })
+        Some(Self { level, labels })
     }
 }
 struct Report {
-    data: Prepared,
+    snapshot: Snapshot,
+    levels: Vec<Prepared>,
     heading: String,
-    details: [String; 3],
 }
 impl Report {
-    fn new(bytes: [u128; 3]) -> Option<Self> {
-        let rows = std::array::from_fn(|i| (NAMES[i], bytes[i]));
-        let data = Prepared::new(&rows)?;
-        // SAFETY: GetLocalTime returns a value and needs no external buffer.
+    fn new(snapshot: Snapshot) -> Option<Self> {
+        let folders = snapshot.folders();
+        let levels = folders
+            .iter()
+            .map(|f| Prepared::new(f.children().iter().map(|&id| folders[id].total())))
+            .collect::<Option<Vec<_>>>()?;
         let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
         let heading = format!(
             "СНИМОК  ·  {:02}.{:02}  {:02}:{:02}:{:02}",
             t.wDay, t.wMonth, t.wHour, t.wMinute, t.wSecond
         );
-        let details = std::array::from_fn(|i| format!("{}   ·   {} Б", NAMES[i], bytes[i]));
         Some(Self {
-            data,
+            snapshot,
+            levels,
             heading,
-            details,
         })
+    }
+    fn current(&self, v: View) -> &Folder {
+        &self.snapshot.folders()[v.folder.unwrap_or(0)]
+    }
+    fn child(&self, v: View, row: usize) -> Option<usize> {
+        self.current(v).children().get(row).copied()
+    }
+    fn input(&self, v: &mut View, key: usize) {
+        let dir = self.current(*v);
+        let count = dir.children().len();
+        match key {
+            13 => {
+                if let Some(id) = self.child(*v, v.row) {
+                    v.folder = Some(id);
+                    v.row = 0;
+                }
+            }
+            8 | 27 => {
+                if let Some((parent, row)) = dir.parent() {
+                    v.folder = (parent != 0).then_some(parent);
+                    v.row = row;
+                }
+            }
+            38 => v.row = v.row.saturating_sub(1),
+            40 => v.row = (v.row + 1).min(count.saturating_sub(1)),
+            33 => v.row = v.row.saturating_sub(PAGE),
+            34 => v.row = (v.row + PAGE).min(count.saturating_sub(1)),
+            36 => v.row = 0,
+            35 => v.row = count.saturating_sub(1),
+            _ => {}
+        }
     }
 }
 thread_local! {
     static REPORT:OnceCell<Report>=const {OnceCell::new()};
     static STATE:Cell<View>=Cell::default();
-    static EXAMPLES:[Option<Prepared>;4]=[&ROOT,&SUB[0],&SUB[1],&SUB[2]].map(Prepared::new);
+    static EXAMPLES:[Option<Prepared>;4]=[&ROOT,&SUB[0],&SUB[1],&SUB[2]].map(|rows|Prepared::new(rows.iter().map(|r|r.1)));
 }
 
 fn color(hex: u32) -> COLORREF {
@@ -154,7 +188,11 @@ impl Canvas {
                 self.dc,
                 &mut buf,
                 &mut r,
-                DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | if right { DT_RIGHT } else { DT_LEFT },
+                DT_VCENTER
+                    | DT_SINGLELINE
+                    | DT_NOPREFIX
+                    | DT_END_ELLIPSIS
+                    | if right { DT_RIGHT } else { DT_LEFT },
             );
             SelectObject(self.dc, old);
             let _ = DeleteObject(font.into());
@@ -164,26 +202,18 @@ impl Canvas {
         if v.report {
             REPORT.with(|report| {
                 if let Some(r) = report.get() {
-                    self.table(bounds, v, &r.data, NAMES, Some(r));
+                    self.table(bounds, v, &r.levels[v.folder.unwrap_or(0)], Some(r));
                 }
             });
         } else {
             EXAMPLES.with(|sets| {
-                let names = v.folder.map_or(ROOT, |i| SUB[i]).map(|(name, _)| name);
                 if let Some(data) = &sets[v.folder.map_or(0, |i| i + 1)] {
-                    self.table(bounds, v, data, names, None);
+                    self.table(bounds, v, data, None);
                 }
             });
         }
     }
-    fn table(
-        &self,
-        bounds: RECT,
-        v: View,
-        data: &Prepared,
-        names: [&str; 3],
-        report: Option<&Report>,
-    ) {
+    fn table(&self, bounds: RECT, v: View, data: &Prepared, report: Option<&Report>) {
         let (bg, fg, muted, line, selected, track, fill) = if v.light {
             (
                 0xffffff, 0x231f23, 0x645d62, 0xeee9eb, 0xf9f3f5, 0xf0dfe3, 0x993f55,
@@ -195,8 +225,8 @@ impl Canvas {
         };
         let rect = |x, y, w, h| self.rect(x, y, w, h);
         self.block(bounds, 0, bg);
-        let title = if v.report {
-            "FolderMeterLab"
+        let title = if let Some(r) = report {
+            r.current(v).name()
         } else {
             v.folder.map_or("Размер папок", |i| ROOT[i].0)
         };
@@ -222,8 +252,23 @@ impl Canvas {
         self.text(rect(332, 60, 240, 30), "Размер", muted, 14, true);
         self.block(rect(28, 95, 544, 1), 0, line);
         let width = self.px(112) as u32;
-        for (i, name) in names.into_iter().enumerate() {
-            let y = 104 + i as i32 * 48;
+        let first = v.row / PAGE * PAGE;
+        if data.labels.is_empty() {
+            self.text(
+                rect(28, 148, 544, 40),
+                "Вложенных папок нет",
+                muted,
+                16,
+                false,
+            );
+        }
+        for i in first..(first + PAGE).min(data.labels.len()) {
+            let name = if let Some(r) = report {
+                r.snapshot.folders()[r.current(v).children()[i]].name()
+            } else {
+                v.folder.map_or(ROOT, |folder| SUB[folder])[i].0
+            };
+            let y = 104 + (i - first) as i32 * 48;
             if i == v.row {
                 self.block(rect(14, y, 572, 46), 8, selected);
                 self.block(rect(14, y + 11, 3, 24), 1, fill);
@@ -231,7 +276,7 @@ impl Canvas {
             self.block(rect(29, y + 14, 11, 8), 2, 0xe3a43e);
             self.block(rect(29, y + 17, 21, 14), 2, 0xf1ba48);
             self.block(rect(29, y + 20, 21, 11), 2, 0xffd675);
-            self.text(rect(64, y, 234, 46), name, fg, 16, false);
+            self.text(rect(64, y, 276, 46), name, fg, 16, false);
             let mut r = rect(352, y + 20, 112, 6);
             r.right = r.left + width as i32;
             self.block(r, 3, track);
@@ -242,30 +287,52 @@ impl Canvas {
             self.text(rect(472, y, 100, 46), &data.labels[i], fg, 16, true);
         }
         self.block(rect(28, 258, 544, 1), 0, line);
-        self.text(
-            rect(28, 269, 544, 28),
-            if let Some(report) = report {
-                &report.details[v.row]
-            } else if v.folder.is_none() {
-                "Двойной щелчок или Enter — открыть папку     ·     T — тема"
+        let details = rect(28, 269, 544, 28);
+        let hint = rect(28, 296, 544, 26);
+        if let Some(r) = report {
+            let folder = r.current(v);
+            let line = if let Some(id) = r.child(v, v.row) {
+                let selected = &r.snapshot.folders()[id];
+                let count = folder.children().len();
+                let mut line = format!("{} из {}   ·   {} Б", v.row + 1, count, selected.total());
+                if v.folder.is_some() {
+                    line.push_str(&format!(
+                        "   ·   Файлы здесь  {}",
+                        format_bytes(folder.direct(), Language::Ru)
+                    ));
+                }
+                line
             } else {
-                "Backspace — назад     ·     T — тема"
-            },
-            muted,
-            14,
-            false,
-        );
-        self.text(
-            rect(28, 296, 544, 26),
-            if v.report {
-                "Снимок трёх папок без обновления     ·     ↑ ↓ выбор     ·     T тема"
-            } else {
-                "Пример с заданными размерами. Диск не сканируется."
-            },
-            muted,
-            14,
-            false,
-        );
+                format!("Файлы в этой папке   ·   {} Б", folder.direct())
+            };
+            self.text(details, &line, muted, 14, false);
+            self.text(
+                hint,
+                "↑ ↓ выбор   ·   Enter открыть   ·   Backspace назад   ·   T тема",
+                muted,
+                14,
+                false,
+            );
+        } else {
+            self.text(
+                details,
+                if v.folder.is_none() {
+                    "Двойной щелчок или Enter — открыть папку     ·     T — тема"
+                } else {
+                    "Backspace — назад     ·     T — тема"
+                },
+                muted,
+                14,
+                false,
+            );
+            self.text(
+                hint,
+                "Пример с заданными размерами. Диск не сканируется.",
+                muted,
+                14,
+                false,
+            );
+        }
     }
 }
 
@@ -337,12 +404,18 @@ unsafe extern "system" fn procedure(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> 
         }
         WM_DPICHANGED => resize(h, unsafe { GetDpiForWindow(h) } as i32),
         WM_KEYDOWN => key = w.0,
+        WM_MOUSEWHEEL if v.report => key = if (w.0 >> 16) as i16 > 0 { 38 } else { 40 },
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
             let dpi = unsafe { GetDpiForWindow(h) }.max(1) as i32;
             let x = (l.0 as i16 as i32) * 96 / dpi;
             let y = ((l.0 >> 16) as i16 as i32) * 96 / dpi;
             if (104..248).contains(&y) {
-                v.row = ((y - 104) / 48) as usize;
+                let row = v.row / PAGE * PAGE + ((y - 104) / 48) as usize;
+                if v.report && !REPORT.with(|r| r.get().is_some_and(|r| r.child(v, row).is_some()))
+                {
+                    return LRESULT(0);
+                }
+                v.row = row;
                 if msg == WM_LBUTTONDBLCLK {
                     key = 13;
                 }
@@ -352,20 +425,28 @@ unsafe extern "system" fn procedure(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> 
         }
         _ => return unsafe { DefWindowProcW(h, msg, w, l) },
     }
-    match key {
-        38 => v.row = (v.row + 2) % 3,
-        40 => v.row = (v.row + 1) % 3,
-        84 => v.light = !v.light,
-        13 if !v.report && v.folder.is_none() => {
-            v.folder = Some(v.row);
-            v.row = 0;
-        }
-        8 | 27 => {
-            if let Some(i) = v.folder.take() {
-                v.row = i;
+    if v.report && key != 84 {
+        REPORT.with(|r| {
+            if let Some(r) = r.get() {
+                r.input(&mut v, key);
             }
+        });
+    } else {
+        match key {
+            38 => v.row = (v.row + 2) % 3,
+            40 => v.row = (v.row + 1) % 3,
+            84 => v.light = !v.light,
+            13 if !v.report && v.folder.is_none() => {
+                v.folder = Some(v.row);
+                v.row = 0;
+            }
+            8 | 27 => {
+                if let Some(i) = v.folder.take() {
+                    v.row = i;
+                }
+            }
+            _ => {}
         }
-        _ => {}
     }
     if v != STATE.get() || msg == WM_DPICHANGED {
         STATE.set(v);
@@ -376,10 +457,10 @@ unsafe extern "system" fn procedure(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> 
     LRESULT(0)
 }
 
-pub fn run(report: Option<[u128; 3]>) -> Result<()> {
-    if let Some(bytes) = report {
-        let data =
-            Report::new(bytes).ok_or_else(|| windows::core::Error::from_hresult(E_OUTOFMEMORY))?;
+pub fn run(report: Option<Snapshot>) -> Result<()> {
+    if let Some(snapshot) = report {
+        let data = Report::new(snapshot)
+            .ok_or_else(|| windows::core::Error::from_hresult(E_OUTOFMEMORY))?;
         REPORT
             .with(|slot| slot.set(data).map_err(|_| ()))
             .map_err(|_| windows::core::Error::from_hresult(E_UNEXPECTED))?;
@@ -406,7 +487,7 @@ pub fn run(report: Option<[u128; 3]>) -> Result<()> {
         let h = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             class.lpszClassName,
-            if report.is_some() {
+            if STATE.get().report {
                 w!("Размер папок  ·  Снимок NTFS")
             } else {
                 w!("Размер папок  ·  Демо")
@@ -440,10 +521,47 @@ pub fn run(report: Option<[u128; 3]>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use folder_meter::{scan::Reading, snapshot::Builder};
+    fn complete(sizes: [u128; 3]) -> [Reading; 3] {
+        sizes.map(|size| Reading {
+            size: Size::Complete(size),
+            ..Reading::default()
+        })
+    }
+    #[test]
+    fn report_navigates_multiple_pages_and_restores_selection() {
+        let mut builder = Builder::lab();
+        for n in 1..=5 {
+            let id = builder.enter(1, &[48 + n]).unwrap();
+            builder.add_file(id, n.into()).unwrap();
+        }
+        let r = Report::new(builder.finish(complete([15, 0, 0])).unwrap()).unwrap();
+        let mut v = View {
+            report: true,
+            ..View::default()
+        };
+        r.input(&mut v, 13);
+        assert_eq!(v.folder, Some(1));
+        r.input(&mut v, 34);
+        assert_eq!(v.row, 3);
+        assert_eq!(r.levels[1].level.bar(3, 150).unwrap().pixels, 40);
+        r.input(&mut v, 40);
+        r.input(&mut v, 13);
+        assert_eq!(r.current(v).direct(), 5);
+        assert!(r.current(v).children().is_empty());
+        r.input(&mut v, 13);
+        r.input(&mut v, 8);
+        assert_eq!((v.folder, v.row), (Some(1), 4));
+        r.input(&mut v, 27);
+        assert_eq!((v.folder, v.row), (None, 0));
+    }
     #[test]
     fn native_report_paints_proportional_bars_on_memory_bitmap() {
-        let r = Report::new([8192, 2048, 0]).unwrap();
-        assert_eq!(r.data.labels, ["8 КиБ", "2 КиБ", "0 Б"]);
+        let mut b = Builder::lab();
+        b.add_file(1, 8192).unwrap();
+        b.add_file(2, 2048).unwrap();
+        let r = Report::new(b.finish(complete([8192, 2048, 0])).unwrap()).unwrap();
+        assert_eq!(r.levels[0].labels, ["8 КиБ", "2 КиБ", "0 Б"]);
         // SAFETY: local memory DC with a 32-bit DIB. No screen pixels or
         // Explorer windows are accessed. Restore the DC before cleanup.
         unsafe {
@@ -469,8 +587,7 @@ mod tests {
                         light,
                         ..View::default()
                     },
-                    &r.data,
-                    NAMES,
+                    &r.levels[0],
                     Some(&r),
                 );
                 for (x, y) in [(385, 127), (450, 127), (360, 175), (385, 175), (360, 223)] {

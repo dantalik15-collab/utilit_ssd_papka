@@ -22,25 +22,15 @@ fn main() -> std::process::ExitCode {
     let report = flag("--report-d");
     if report || flag("--tree-d") {
         println!("Тестовый снимок D:\\FolderMeterLab. До завершения данные предварительные.");
-        return match common::with_timeout(ntfs::tree::measure, 15) {
-            Ok(rows) if report => {
-                let mut bytes = [0; 3];
-                for (i, row) in rows.iter().enumerate() {
-                    let folder_meter::Size::Complete(size) = row.size else {
-                        eprintln!("Нет полной суммы для всех папок. Сравнение отключено.");
-                        return std::process::ExitCode::FAILURE;
-                    };
-                    bytes[i] = size;
-                }
-                // The worker has already closed the directory handles and watch.
-                if demo::run(Some(bytes)).is_ok() {
-                    std::process::ExitCode::SUCCESS
-                } else {
-                    eprintln!("Не удалось открыть окно отчёта.");
-                    std::process::ExitCode::FAILURE
-                }
-            }
-            Ok(_) => std::process::ExitCode::SUCCESS,
+        let result = if report {
+            common::with_timeout(ntfs::tree::report, 15).and_then(|snapshot| {
+                demo::run(Some(snapshot)).map_err(|_| "не удалось открыть отчёт")
+            })
+        } else {
+            common::with_timeout(ntfs::tree::measure, 15)
+        };
+        return match result {
+            Ok(()) => std::process::ExitCode::SUCCESS,
             Err(reason) => {
                 eprintln!("STOP: {reason}. Снимок недействителен.");
                 std::process::ExitCode::FAILURE

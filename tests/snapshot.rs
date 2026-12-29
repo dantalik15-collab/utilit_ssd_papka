@@ -1,0 +1,70 @@
+use folder_meter::{
+    Size,
+    scan::Reading,
+    snapshot::{Builder, MAX_FOLDERS},
+};
+fn rows(n: u128, m: u128) -> [Reading; 3] {
+    [n, m, 0].map(|bytes| Reading {
+        size: Size::Complete(bytes),
+        ..Reading::default()
+    })
+}
+fn name(s: &str) -> Vec<u16> {
+    s.encode_utf16().collect()
+}
+
+#[test]
+fn interleaved_branches_keep_separate_totals_and_back_positions() {
+    let mut b = Builder::lab();
+    let a = b.enter(1, &name("Каталог 📁")).unwrap();
+    let other = b.enter(2, &name("Каталог 📁")).unwrap();
+    let sub = b.enter(a, &name("sub")).unwrap();
+    let empty = b.enter(1, &name("empty")).unwrap();
+    for (id, n) in [(1, 100), (sub, 400), (other, 20), (a, 30)] {
+        b.add_file(id, n).unwrap();
+    }
+    let s = b.finish(rows(530, 20)).unwrap();
+    let f = s.folders();
+    assert_eq!(f[0].total(), 550);
+    assert_eq!(f[1].children(), [a, empty]);
+    assert_eq!(f[1].direct(), 100);
+    assert_eq!(f[a].name(), "Каталог 📁");
+    assert_eq!(f[a].total(), 430);
+    assert_eq!(f[sub].parent(), Some((a, 0)));
+    assert_eq!(f[empty].parent(), Some((1, 1)));
+    assert_eq!(f[empty].total(), 0);
+    assert!(f[0].parent().is_none());
+}
+#[test]
+fn no_partial_inconsistent_or_skipped_report() {
+    assert!(Builder::lab().finish(rows(1, 0)).is_err());
+    let mut r = rows(0, 0);
+    r[1].skipped = 1;
+    assert!(Builder::lab().finish(r).is_err());
+    for state in [Size::Partial(0), Size::Changed, Size::Limited, Size::Denied] {
+        let mut r = rows(0, 0);
+        r[0].size = state;
+        assert!(Builder::lab().finish(r).is_err());
+    }
+}
+#[test]
+fn bounded_names_and_membership() {
+    let mut b = Builder::lab();
+    assert!(b.add_file(0, 100).is_err());
+    assert!(b.enter(55, &name("no parent")).is_err());
+    for bad in [
+        vec![0xd800],
+        name("control\n"),
+        name("ab\u{202e}cd"),
+        vec![97; 256],
+        vec![],
+    ] {
+        assert!(b.enter(1, &bad).is_err());
+    }
+    for i in 3..MAX_FOLDERS {
+        b.enter(2, &name(&i.to_string())).unwrap();
+    }
+    assert!(b.enter(2, &name("excess")).is_err());
+    let snapshot = b.finish(rows(0, 0)).unwrap();
+    assert_eq!(snapshot.folders().len(), MAX_FOLDERS + 1);
+}

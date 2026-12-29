@@ -5,6 +5,7 @@ use folder_meter::{
     binding::NAMES,
     format_bytes,
     scan::{self, Cache, Reading, Step},
+    snapshot::{Builder, Snapshot},
 };
 use std::time::{Duration, Instant};
 use windows::Win32::System::Threading::{
@@ -17,15 +18,17 @@ struct Frame {
     page: Box<Page>,
     offset: usize,
     first: bool,
+    node: usize,
 }
 impl Frame {
-    fn new(handle: Owned, entry: Entry) -> Self {
+    fn new(handle: Owned, entry: Entry, node: usize) -> Self {
         Self {
             handle,
             entry,
             page: Box::new(Page([0; 16384])),
             offset: 16384,
             first: true,
+            node,
         }
     }
     fn validate(&self, volume: u64) -> Check<()> {
@@ -132,12 +135,12 @@ impl Branch {
         let h = for_listing(&meta)?;
         verify(parent, &h, name, true, vol, entry)?;
         Ok(Self {
-            stack: vec![Frame::new(h, entry)],
+            stack: vec![Frame::new(h, entry, slot + 1)],
             visited: 0,
         })
     }
 
-    fn advance(&mut self, s: &Session<'_>) -> Check<Step> {
+    fn advance(&mut self, s: &Session<'_>, outline: Option<&mut Builder>) -> Check<Step> {
         let mut name_buf = [0u16; 255];
         loop {
             s.check()?;
@@ -192,7 +195,8 @@ impl Branch {
                 }
             }
             s.check()?;
-            let parent = &self.stack.last().ok_or("missing parent")?.handle;
+            let current = self.stack.last().ok_or("missing parent")?;
+            let parent = &current.handle;
             let h = native_open(Request::Metadata {
                 parent: Some(parent),
                 name,
@@ -202,7 +206,11 @@ impl Branch {
             s.check()?;
             if directory {
                 let listing = for_listing(&h)?;
-                self.stack.push(Frame::new(listing, entry));
+                let node = match outline {
+                    Some(b) => b.enter(current.node, name)?,
+                    None => 0,
+                };
+                self.stack.push(Frame::new(listing, entry, node));
                 return Ok(Step::Enter);
             }
             let stat = info!(h, FileStandardInfo, FILE_STANDARD_INFO);
@@ -218,7 +226,11 @@ impl Branch {
             if stat.NumberOfLinks != 1 {
                 return Ok(Step::Skip);
             }
-            return Ok(Step::Bytes(stat.AllocationSize as u64));
+            let bytes = stat.AllocationSize as u64;
+            if let Some(b) = outline {
+                b.add_file(current.node, bytes)?;
+            }
+            return Ok(Step::Bytes(bytes));
         }
     }
 }
@@ -289,6 +301,13 @@ impl<'a> Session<'a> {
         self.boundary()
     }
     fn read(&mut self, ready: impl FnMut(usize, Reading)) -> Check<([Reading; 3], bool)> {
+        self.read_into(ready, None)
+    }
+    fn read_into(
+        &mut self,
+        ready: impl FnMut(usize, Reading),
+        mut outline: Option<&mut Builder>,
+    ) -> Check<([Reading; 3], bool)> {
         // An error at any point permanently revokes this session, even if a
         // directory later reappears under its old name.
         let mut cache = self.cache.take().ok_or("session revoked")?;
@@ -312,7 +331,10 @@ impl<'a> Session<'a> {
                         self.anchors[i],
                     )?);
                 }
-                let step = branches[i].as_mut().ok_or("branch")?.advance(self)?;
+                let step = branches[i]
+                    .as_mut()
+                    .ok_or("branch")?
+                    .advance(self, outline.as_deref_mut())?;
                 if matches!(step, Step::End | Step::Limit) {
                     branches[i] = None;
                     self.publishable()?;
@@ -334,6 +356,7 @@ impl<'a> Session<'a> {
 fn cold<'a>(
     root: &'a Owned,
     target: Option<&'a str>,
+    mut outline: Option<&mut Builder>,
     mut emit: impl FnMut(Option<(usize, Reading)>),
 ) -> Check<(Session<'a>, [Reading; 3])> {
     let mut session = Session::start(root, target)?;
@@ -341,10 +364,13 @@ fn cold<'a>(
     let identity = |s: &Session<'_>| (s.root_id, s.volume, s.lab.id, s.anchors.map(|e| e.id));
     let original = identity(&session);
     for pass in 0..=1 {
-        match session.read(|slot, row| emit(Some((slot, row)))) {
+        match session.read_into(|slot, row| emit(Some((slot, row))), outline.as_deref_mut()) {
             Ok((rows, false)) => return Ok((session, rows)),
             Ok((_, true)) => return Err("unexpected cache hit"),
             Err(super::watch::CHANGED) if pass == 0 => {
+                if let Some(b) = outline.as_deref_mut() {
+                    *b = Builder::lab();
+                }
                 emit(None);
                 drop(session);
                 std::thread::sleep(Duration::from_millis(150));
@@ -363,13 +389,21 @@ fn cold<'a>(
     Err("unstable tree")
 }
 
-pub fn measure() -> Check<[Reading; 3]> {
+pub fn measure() -> Check<()> {
+    scan_lab(None).map(|_| ())
+}
+pub fn report() -> Check<Snapshot> {
+    let mut b = Builder::lab();
+    let rows = scan_lab(Some(&mut b))?;
+    b.finish(rows)
+}
+fn scan_lab(outline: Option<&mut Builder>) -> Check<[Reading; 3]> {
     // SAFETY: applies to this diagnostic worker only, which exits after the run.
     unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN) }
         .map_err(|_| "background priority")?;
     let started = Instant::now();
     let (target, root) = lab_root()?;
-    let (mut session, rows) = cold(&root, Some(&target), |event| {
+    let (mut session, rows) = cold(&root, Some(&target), outline, |event| {
         let Some((i, r)) = event else {
             println!(
                 "Дерево изменилось. Предварительные числа отозваны, выполняется один новый расчёт."
@@ -511,7 +545,7 @@ mod tests {
         for _ in 0..samples {
             let start = Instant::now();
             let mut order = Vec::with_capacity(3);
-            let (mut session, rows) = cold(&root, None, |event| match event {
+            let (mut session, rows) = cold(&root, None, None, |event| match event {
                 Some((i, _)) => order.push((i, start.elapsed())),
                 None => {
                     order.clear();
@@ -557,13 +591,39 @@ mod tests {
     }
 
     #[test]
+    fn native_snapshot_matches_nested_files_and_survives_closed_handles() {
+        let mut f = Fixture::create("report");
+        let a = f.branch(0);
+        let b = f.dir(&a, "Код");
+        let c = f.dir(&b, "Тесты");
+        let direct = f.write(a.join("root.txt"), 8192);
+        let nested = f.write(c.join("child.txt"), 16384);
+        let snapshot = {
+            let root = f.handle();
+            let mut builder = Builder::lab();
+            let (_session, rows) = cold(&root, None, Some(&mut builder), |_| {}).unwrap();
+            builder.finish(rows).unwrap()
+        };
+        drop(f);
+        let folders = snapshot.folders();
+        assert_eq!(folders[1].total(), direct + nested);
+        assert_eq!(folders[1].direct(), direct);
+        let child = folders[1].children()[0];
+        let grandchild = folders[child].children()[0];
+        assert_eq!(folders[child].name(), "Код");
+        assert_eq!(folders[grandchild].name(), "Тесты");
+        assert_eq!(folders[grandchild].direct(), nested);
+        assert_eq!(folders[grandchild].parent(), Some((child, 0)));
+    }
+
+    #[test]
     fn native_change_revokes_even_without_root_rename() {
         let mut f = Fixture::create("watch");
         let sub = f.dir(&f.branch(0), "child");
         let path = sub.join("mutable.bin");
         f.write(path.clone(), 4096);
         let root = f.handle();
-        let (mut session, _) = cold(&root, None, |_| {}).unwrap();
+        let (mut session, _) = cold(&root, None, None, |_| {}).unwrap();
         let mut file = OpenOptions::new().append(true).open(path).unwrap();
         file.write_all(&[1; 8192]).unwrap();
         drop(file);
@@ -582,7 +642,7 @@ mod tests {
     fn native_renamed_root_rejects_cached_sizes() {
         let f = Fixture::create("rename");
         let root = f.handle();
-        let (mut session, _) = cold(&root, None, |_| {}).unwrap();
+        let (mut session, _) = cold(&root, None, None, |_| {}).unwrap();
         let lab = f.root.join(LAB);
         let other = f.root.join("moved");
         fs::rename(&lab, &other).unwrap();

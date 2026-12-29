@@ -1,0 +1,122 @@
+//! An immutable, bounded view of a completed lab scan. Names are display
+//! strings only. There are no filesystem handles, paths or file names here.
+use crate::{
+    Size,
+    binding::{Check, NAMES},
+    scan::Reading,
+};
+
+pub const MAX_FOLDERS: usize = 2048;
+
+#[derive(Debug)]
+pub struct Folder {
+    name: String,
+    parent: Option<(usize, usize)>,
+    children: Vec<usize>,
+    direct: u128,
+    total: u128,
+}
+
+impl Folder {
+    fn new(name: String, parent: Option<(usize, usize)>) -> Self {
+        Self {
+            name,
+            parent,
+            children: Vec::new(),
+            direct: 0,
+            total: 0,
+        }
+    }
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+    pub fn total(&self) -> u128 {
+        self.total
+    }
+    pub fn direct(&self) -> u128 {
+        self.direct
+    }
+    pub fn children(&self) -> &[usize] {
+        &self.children
+    }
+    /// Index of the parent and the selected row to restore on return.
+    pub fn parent(&self) -> Option<(usize, usize)> {
+        self.parent
+    }
+}
+
+pub struct Snapshot(Vec<Folder>);
+impl Snapshot {
+    pub fn folders(&self) -> &[Folder] {
+        &self.0
+    }
+}
+
+/// Index 0 is a virtual grouping of the three allowed roots. The remaining
+/// nodes are appended after their parents, even when scans are interleaved.
+pub struct Builder(Vec<Folder>);
+impl Builder {
+    pub fn lab() -> Self {
+        let mut folders = vec![Folder::new("FolderMeterLab".into(), None)];
+        for (i, name) in NAMES.into_iter().enumerate() {
+            folders[0].children.push(i + 1);
+            folders.push(Folder::new(name.into(), Some((0, i))));
+        }
+        Self(folders)
+    }
+
+    pub fn enter(&mut self, parent: usize, units: &[u16]) -> Check<usize> {
+        if self.0.len() > MAX_FOLDERS {
+            return Err("snapshot folder limit");
+        }
+        if parent == 0 || units.is_empty() || units.len() > 255 {
+            return Err("invalid snapshot entry");
+        }
+        let name = String::from_utf16(units).map_err(|_| "invalid folder name")?;
+        if name.chars().any(|c|c.is_control() || matches!(c,'\u{061c}'|'\u{200e}'|'\u{200f}'|'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')) {
+            return Err("unsupported display characters");
+        }
+        let index = self.0.len();
+        let children = &mut self.0.get_mut(parent).ok_or("snapshot parent")?.children;
+        let row = children.len();
+        children.push(index);
+        self.0.push(Folder::new(name, Some((parent, row))));
+        Ok(index)
+    }
+
+    pub fn add_file(&mut self, folder: usize, bytes: u64) -> Check<()> {
+        if folder == 0 {
+            return Err("outside report roots");
+        }
+        let node = self.0.get_mut(folder).ok_or("snapshot folder")?;
+        node.direct = node
+            .direct
+            .checked_add(bytes.into())
+            .ok_or("snapshot overflow")?;
+        Ok(())
+    }
+
+    /// One reverse pass, without recursion or a second disk read. Cross-check
+    /// the independent branch sums before exposing any row to the UI.
+    pub fn finish(mut self, rows: [Reading; 3]) -> Check<Snapshot> {
+        for id in (1..self.0.len()).rev() {
+            let node = &mut self.0[id];
+            node.total = node
+                .total
+                .checked_add(node.direct)
+                .ok_or("snapshot overflow")?;
+            let total = node.total;
+            let (parent, _) = node.parent.ok_or("snapshot parent")?;
+            self.0[parent].total = self.0[parent]
+                .total
+                .checked_add(total)
+                .ok_or("snapshot overflow")?;
+        }
+        for (i, r) in rows.iter().enumerate() {
+            if r.skipped != 0 || r.size != Size::Complete(self.0[i + 1].total) {
+                return Err("incomplete or inconsistent snapshot");
+            }
+        }
+        Ok(Snapshot(self.0))
+    }
+}

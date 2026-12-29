@@ -6,6 +6,7 @@ pub mod binding;
 pub mod overlay;
 pub mod records;
 pub mod scan;
+pub mod snapshot;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Size {
