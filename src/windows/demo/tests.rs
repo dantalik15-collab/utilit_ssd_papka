@@ -1,0 +1,228 @@
+use super::*;
+use folder_meter::{scan::Reading, snapshot::Builder};
+fn complete(sizes: [u128; 3]) -> [Reading; 3] {
+    sizes.map(|size| Reading {
+        size: Size::Complete(size),
+        ..Reading::default()
+    })
+}
+#[test]
+fn report_navigates_multiple_pages_and_restores_selection() {
+    let mut builder = Builder::lab();
+    for n in 1..=5 {
+        let id = builder.enter(1, &[48 + n]).unwrap();
+        builder.add_file(id, n.into()).unwrap();
+    }
+    let r = Report::new(builder.finish(complete([15, 0, 0])).unwrap()).unwrap();
+    let mut v = View {
+        report: true,
+        ..View::default()
+    };
+    r.input(&mut v, 13);
+    assert_eq!(v.folder, Some(1));
+    r.input(&mut v, 34);
+    assert_eq!(v.row, 3);
+    assert_eq!(r.levels[1].level.bar(3, 150).unwrap().pixels, 40);
+    r.input(&mut v, 40);
+    r.input(&mut v, 13);
+    assert_eq!(r.current(v).direct(), 5);
+    assert!(r.current(v).children().is_empty());
+    r.input(&mut v, 13);
+    r.input(&mut v, 8);
+    assert_eq!((v.folder, v.row), (Some(1), 4));
+    r.input(&mut v, 27);
+    assert_eq!((v.folder, v.row), (None, 0));
+}
+#[test]
+fn report_sort_preserves_identity_on_ties_back_and_page_change() {
+    let mut b = Builder::lab();
+    for (i, n) in [2, 0, 9, 2, 7].into_iter().enumerate() {
+        let id = b.enter(1, &[65 + i as u16]).unwrap();
+        b.add_file(id, n).unwrap();
+    }
+    b.add_file(2, 30).unwrap();
+    let r = Report::new(b.finish(complete([20, 30, 0])).unwrap()).unwrap();
+    let mut v = View {
+        report: true,
+        ..View::default()
+    };
+    r.input(&mut v, 83);
+    assert_eq!(v.row, 1);
+    r.input(&mut v, 13);
+    assert_eq!(v.folder, Some(1));
+    assert_eq!(r.by_size[1], [2, 4, 0, 3, 1]);
+    r.input(&mut v, 35);
+    let empty = r.child(v, v.row).unwrap();
+    assert_eq!(r.snapshot.folders()[empty].name(), "B");
+    r.input(&mut v, 13);
+    assert_eq!(r.current(v).total(), 0);
+    r.input(&mut v, 8);
+    assert_eq!(v.row, 4);
+    r.input(&mut v, 83);
+    assert_eq!(v.row, 1);
+    assert_eq!(r.child(v, v.row), Some(empty));
+    r.input(&mut v, 8);
+    assert_eq!((v.folder, v.row), (None, 0));
+}
+
+#[test]
+fn native_report_worker_wakes_window_and_refresh_clears_all_old_state() {
+    use windows::Win32::System::Threading::WaitForSingleObject;
+    let mut active = Active::start(|emit| {
+        let rows = complete([0, 0, 0]);
+        for i in [2, 0, 1] {
+            emit(Some((i, rows[i])));
+        }
+        Builder::lab().finish(rows)
+    })
+    .unwrap();
+    let snapshot = loop {
+        let handle = HANDLE(active.event.as_raw_handle());
+        // SAFETY: active owns the event and no window needs pumping in this test.
+        assert_eq!(unsafe { WaitForSingleObject(handle, 3000) }, WAIT_OBJECT_0);
+        if let Update::Ready(snapshot) = active.job.poll().unwrap() {
+            break snapshot;
+        }
+    };
+    REPORT.with_borrow_mut(|r| *r = Some(Rc::new(Report::new(snapshot).unwrap())));
+    PREVIEW.set(Preview {
+        attempt: 3,
+        rows: [Size::Complete(100); 3],
+    });
+    STATE.set(View {
+        folder: Some(1),
+        row: 2,
+        light: true,
+        report: true,
+        largest_first: true,
+    });
+    reset_view();
+    assert!(REPORT.with_borrow(Option::is_none));
+    assert_eq!(PREVIEW.get(), Preview::default());
+    let v = STATE.get();
+    assert!(v.light && v.report && !v.largest_first);
+    assert_eq!((v.folder, v.row), (None, 0));
+}
+#[test]
+fn native_report_paints_proportional_bars_on_memory_bitmap() {
+    let mut b = Builder::lab();
+    b.add_file(1, 2048).unwrap();
+    b.add_file(2, 8192).unwrap();
+    let r = Report::new(b.finish(complete([2048, 8192, 0])).unwrap()).unwrap();
+    assert_eq!(r.levels[0].labels, ["2 КиБ", "8 КиБ", "0 Б"]);
+    // SAFETY: local memory DC with a 32-bit DIB. No screen pixels or
+    // Explorer windows are accessed. Restore the DC before cleanup.
+    unsafe {
+        let dc = CreateCompatibleDC(None);
+        assert!(!dc.is_invalid());
+        let mut info = BITMAPINFO::default();
+        info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+        info.bmiHeader.biWidth = 600;
+        info.bmiHeader.biHeight = -338;
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 32;
+        let mut pixels = std::ptr::null_mut();
+        let bmp = CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut pixels, None, 0).unwrap();
+        let previous = SelectObject(dc, bmp.into());
+        let canvas = Canvas { dc, dpi: 96 };
+        let mut actual = vec![];
+        for light in [false, true] {
+            let area = canvas.rect(0, 0, 600, 338);
+            canvas.table(
+                area,
+                View {
+                    report: true,
+                    light,
+                    ..View::default()
+                },
+                None,
+                None,
+            );
+            assert_eq!(
+                GetPixel(dc, 385, 127),
+                color(if light { 0xf9f3f5 } else { 0x30292f })
+            );
+            canvas.table(
+                area,
+                View {
+                    report: true,
+                    light,
+                    ..View::default()
+                },
+                Some(&r.levels[0]),
+                Some(&r),
+            );
+            assert_eq!(
+                GetPixel(dc, 385, 127),
+                color(if light { 0xf0dfe3 } else { 0x49343b })
+            );
+            canvas.table(
+                canvas.rect(0, 0, 600, 338),
+                View {
+                    report: true,
+                    largest_first: true,
+                    light,
+                    ..View::default()
+                },
+                Some(&r.levels[0]),
+                Some(&r),
+            );
+            for (x, y) in [(385, 127), (450, 127), (360, 175), (385, 175), (360, 223)] {
+                actual.push(GetPixel(dc, x, y));
+            }
+        }
+        SelectObject(dc, previous);
+        let _ = DeleteObject(bmp.into());
+        let _ = DeleteDC(dc);
+        assert_eq!(
+            actual,
+            [
+                0xce7485, 0x49343b, 0xce7485, 0x49343b, 0x49343b, 0x993f55, 0xf0dfe3, 0x993f55,
+                0xf0dfe3, 0xf0dfe3
+            ]
+            .map(color)
+        );
+    }
+}
+
+#[test]
+fn native_cancel_while_worker_is_blocked() {
+    use std::{
+        sync::atomic::{AtomicBool, Ordering},
+        time::{Duration, Instant},
+    };
+    static CANCELLED: AtomicBool = AtomicBool::new(false);
+    fn stalled(
+        _: &mut dyn FnMut(folder_meter::progress::Change),
+    ) -> folder_meter::binding::Check<Snapshot> {
+        let start = Instant::now();
+        while !CANCELLED.load(Ordering::Acquire) && start.elapsed() < Duration::from_secs(3) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Err("worker returned before cancellation")
+    }
+    // SAFETY: our own invisible STATIC window. No sent input, foreign windows
+    // or disk access. A blocking loop would see the worker error instead.
+    unsafe {
+        let h = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            w!("STATIC"),
+            w!("cancel test"),
+            WS_POPUP,
+            0,
+            0,
+            1,
+            1,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        PostMessageW(Some(h), WM_KEYDOWN, WPARAM(27), LPARAM(0)).unwrap();
+        let result = message_loop(h, Some(stalled));
+        CANCELLED.store(true, Ordering::Release);
+        result.unwrap();
+        assert!(!IsWindow(Some(h)).as_bool());
+    }
+}

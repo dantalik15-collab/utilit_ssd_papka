@@ -258,4 +258,102 @@ mod tests {
             .unwrap();
         }
     }
+
+    #[test]
+    fn native_binding_to_pixels_is_independent_of_sort_and_provider_order() {
+        use folder_meter::binding::{Header, Layout, NAMES, Row, Shell, confirm};
+        use std::time::Duration;
+        const ORDERS: [[usize; 3]; 6] = [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ];
+        let area = Bounds {
+            left: -600,
+            top: -40,
+            right: 0,
+            bottom: 120,
+        };
+        for physical in ORDERS {
+            let mut origins = [(0, 0); 3];
+            let mut slots = Vec::new();
+            for (position, id) in physical.into_iter().enumerate() {
+                let top = 40 * position as i32;
+                origins[id] = (-580, top + 5);
+                let rect = Bounds {
+                    top,
+                    bottom: top + 40,
+                    ..area
+                };
+                slots.push(Row {
+                    name: NAMES[id].into(),
+                    rect,
+                    sizes: vec![(Bounds { left: -300, ..rect }, true)],
+                });
+            }
+            let shell = Shell {
+                view: 2,
+                bounds: area,
+                columns: 2,
+                size_column: 1,
+                origins,
+            };
+            for provider in ORDERS {
+                let layout = Layout {
+                    headers: vec![
+                        Header {
+                            rect: Bounds {
+                                bottom: 0,
+                                right: -300,
+                                ..area
+                            },
+                            size_label: false,
+                        },
+                        Header {
+                            rect: Bounds {
+                                bottom: 0,
+                                left: -300,
+                                ..area
+                            },
+                            size_label: true,
+                        },
+                    ],
+                    rows: provider.map(|i| slots[i].clone()).into(),
+                };
+                let cells = confirm(&shell, &shell, &layout, &layout, Duration::ZERO).unwrap();
+                let frame = Frame {
+                    window: 1,
+                    pid: 1,
+                    born: 1,
+                    view: 2,
+                    rect: area,
+                    viewport: area,
+                    dpi: 96,
+                    cells,
+                };
+                for light in [false, true] {
+                    paint(&frame, light, |_, p, px| {
+                        let fill = if light { 0xff993f55 } else { 0xffce7485 };
+                        let track = if light { 0xfff0dfe3 } else { 0xff49343b };
+                        for (row, id) in physical.into_iter().enumerate() {
+                            let start = (40 * row + 20) * p.width as usize + p.padding as usize;
+                            // Independent expectations for 8 / 2 / 0 GiB at 112 px.
+                            for x in 3..109 {
+                                assert_eq!(
+                                    px[start + x],
+                                    if x < [90, 22, 0][id] { fill } else { track }
+                                );
+                            }
+                        }
+                        Ok(())
+                    })
+                    .unwrap();
+                }
+            }
+        }
+        println!("LAB_BINDING rendered=72 rows=216");
+    }
 }

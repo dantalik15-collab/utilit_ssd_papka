@@ -366,7 +366,7 @@ fn cold<'a>(
     // Freshly opened nested directories may produce consecutive NTFS
     // notifications. Three disrupted attempts stop the trial, regardless
     // of cause. The original session budget applies across all attempts.
-    const ATTEMPTS: usize = 3;
+    use folder_meter::progress::ATTEMPTS;
     for pass in 1..=ATTEMPTS {
         match session.read_into(|slot, row| emit(Some((slot, row))), outline.as_deref_mut()) {
             Ok((rows, false)) => return Ok((session, rows)),
@@ -395,20 +395,24 @@ fn cold<'a>(
 }
 
 pub fn measure() -> Check<()> {
-    scan_lab(None).map(|_| ())
+    scan_lab(None, &mut |_| {}).map(|_| ())
 }
-pub fn report() -> Check<Snapshot> {
+pub fn report(emit: &mut dyn FnMut(folder_meter::progress::Change)) -> Check<Snapshot> {
     let mut b = Builder::lab();
-    let rows = scan_lab(Some(&mut b))?;
+    let rows = scan_lab(Some(&mut b), emit)?;
     b.finish(rows)
 }
-fn scan_lab(outline: Option<&mut Builder>) -> Check<[Reading; 3]> {
+fn scan_lab(
+    outline: Option<&mut Builder>,
+    emit: &mut dyn FnMut(folder_meter::progress::Change),
+) -> Check<[Reading; 3]> {
     // SAFETY: applies to this diagnostic worker only, which exits after the run.
     unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN) }
         .map_err(|_| "background priority")?;
     let started = Instant::now();
     let (target, root) = lab_root()?;
     let (mut session, rows) = cold(&root, Some(&target), outline, |event| {
+        emit(event);
         let Some((i, r)) = event else {
             println!(
                 "Дерево изменилось. Предварительные числа отозваны. Повторный расчёт через 150 мс."
@@ -628,6 +632,41 @@ mod tests {
         assert_eq!(folders[grandchild].name(), "Тесты");
         assert_eq!(folders[grandchild].direct(), nested);
         assert_eq!(folders[grandchild].parent(), Some((child, 0)));
+    }
+
+    #[test]
+    fn native_ntfs_report_reaches_ui_channel_with_verified_totals() {
+        use folder_meter::progress::{Job, Update};
+        let (wake, wait) = std::sync::mpsc::channel();
+        let mut job = Job::start(
+            |emit| {
+                let mut f = Fixture::create("channel");
+                let parent = f.branch(0);
+                let dir = f.dir(&parent, "Projects");
+                let expected = f.write(dir.join("data.txt"), 16384);
+                let root = f.handle();
+                let mut builder = Builder::lab();
+                let (_session, rows) = cold(&root, None, Some(&mut builder), emit)?;
+                let snapshot = builder.finish(rows)?;
+                assert_eq!(snapshot.folders()[1].total(), expected);
+                Ok(snapshot)
+            },
+            move || {
+                let _ = wake.send(());
+            },
+        )
+        .unwrap();
+        loop {
+            wait.recv_timeout(job.remaining()).unwrap();
+            if let Update::Ready(snapshot) = job.poll().unwrap() {
+                let nodes = snapshot.folders();
+                assert_eq!(nodes.len(), 5);
+                assert_eq!(nodes[4].name(), "Projects");
+                assert_eq!(nodes[1].total(), nodes[4].direct());
+                assert_eq!(nodes[2].total(), 0);
+                break;
+            }
+        }
     }
 
     #[test]

@@ -1,7 +1,17 @@
-//! Standalone demo or immutable lab report. No I/O in the UI thread.
+//! Standalone demo or progressive NTFS report. Filesystem work stays off the UI thread.
 use folder_meter::snapshot::{Folder, Snapshot};
 use folder_meter::{Language, Level, Size, format_bytes};
-use std::cell::{Cell, OnceCell};
+use folder_meter::{
+    binding::NAMES,
+    progress::{Job, Preview, Scan, Update},
+};
+use std::{
+    cell::{Cell, RefCell},
+    os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    rc::Rc,
+    sync::Arc,
+};
+use windows::Win32::System::Threading::{CreateEventW, SetEvent};
 use windows::{
     Win32::{
         Foundation::*,
@@ -33,6 +43,7 @@ struct View {
     row: usize,
     light: bool,
     report: bool,
+    largest_first: bool,
 }
 const PAGE: usize = 3;
 struct Prepared {
@@ -56,6 +67,7 @@ struct Report {
     snapshot: Snapshot,
     levels: Vec<Prepared>,
     heading: String,
+    by_size: Vec<Vec<usize>>,
 }
 impl Report {
     fn new(snapshot: Snapshot) -> Option<Self> {
@@ -64,6 +76,18 @@ impl Report {
             .iter()
             .map(|f| Prepared::new(f.children().iter().map(|&id| folders[id].total())))
             .collect::<Option<Vec<_>>>()?;
+        // Permute row indexes only. The data and folder IDs stay in scan order.
+        let by_size = folders
+            .iter()
+            .map(|dir| {
+                let children = dir.children();
+                let mut order: Vec<_> = (0..children.len()).collect();
+                order.sort_unstable_by_key(|&slot| {
+                    (std::cmp::Reverse(folders[children[slot]].total()), slot)
+                });
+                order
+            })
+            .collect();
         let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
         let heading = format!(
             "СНИМОК  ·  {:02}.{:02}  {:02}:{:02}:{:02}",
@@ -73,13 +97,31 @@ impl Report {
             snapshot,
             levels,
             heading,
+            by_size,
         })
     }
     fn current(&self, v: View) -> &Folder {
         &self.snapshot.folders()[v.folder.unwrap_or(0)]
     }
+    fn slot(&self, v: View, row: usize) -> Option<usize> {
+        if v.largest_first {
+            self.by_size[v.folder.unwrap_or(0)].get(row).copied()
+        } else {
+            (row < self.current(v).children().len()).then_some(row)
+        }
+    }
+    fn position(&self, v: View, slot: usize) -> usize {
+        if v.largest_first {
+            self.by_size[v.folder.unwrap_or(0)]
+                .iter()
+                .position(|&i| i == slot)
+                .unwrap_or(0)
+        } else {
+            slot
+        }
+    }
     fn child(&self, v: View, row: usize) -> Option<usize> {
-        self.current(v).children().get(row).copied()
+        self.current(v).children().get(self.slot(v, row)?).copied()
     }
     fn input(&self, v: &mut View, key: usize) {
         let dir = self.current(*v);
@@ -94,8 +136,13 @@ impl Report {
             8 | 27 => {
                 if let Some((parent, row)) = dir.parent() {
                     v.folder = (parent != 0).then_some(parent);
-                    v.row = row;
+                    v.row = self.position(*v, row);
                 }
+            }
+            83 => {
+                let selected = self.slot(*v, v.row);
+                v.largest_first = !v.largest_first;
+                v.row = selected.map_or(0, |slot| self.position(*v, slot));
             }
             38 => v.row = v.row.saturating_sub(1),
             40 => v.row = (v.row + 1).min(count.saturating_sub(1)),
@@ -108,7 +155,8 @@ impl Report {
     }
 }
 thread_local! {
-    static REPORT:OnceCell<Report>=const {OnceCell::new()};
+    static REPORT:RefCell<Option<Rc<Report>>>=const {RefCell::new(None)};
+    static PREVIEW:Cell<Preview>=Cell::default();
     static STATE:Cell<View>=Cell::default();
     static EXAMPLES:[Option<Prepared>;4]=[&ROOT,&SUB[0],&SUB[1],&SUB[2]].map(|rows|Prepared::new(rows.iter().map(|r|r.1)));
 }
@@ -200,20 +248,18 @@ impl Canvas {
     }
     fn draw(&self, bounds: RECT, v: View) {
         if v.report {
-            REPORT.with(|report| {
-                if let Some(r) = report.get() {
-                    self.table(bounds, v, &r.levels[v.folder.unwrap_or(0)], Some(r));
-                }
-            });
+            let report = REPORT.with_borrow(Clone::clone);
+            let level = report.as_ref().map(|r| &r.levels[v.folder.unwrap_or(0)]);
+            self.table(bounds, v, level, report.as_deref());
         } else {
             EXAMPLES.with(|sets| {
                 if let Some(data) = &sets[v.folder.map_or(0, |i| i + 1)] {
-                    self.table(bounds, v, data, None);
+                    self.table(bounds, v, Some(data), None);
                 }
             });
         }
     }
-    fn table(&self, bounds: RECT, v: View, data: &Prepared, report: Option<&Report>) {
+    fn table(&self, bounds: RECT, v: View, data: Option<&Prepared>, report: Option<&Report>) {
         let (bg, fg, muted, line, selected, track, fill) = if v.light {
             (
                 0xffffff, 0x231f23, 0x645d62, 0xeee9eb, 0xf9f3f5, 0xf0dfe3, 0x993f55,
@@ -227,13 +273,22 @@ impl Canvas {
         self.block(bounds, 0, bg);
         let title = if let Some(r) = report {
             r.current(v).name()
+        } else if v.report {
+            "FolderMeterLab"
         } else {
             v.folder.map_or("Размер папок", |i| ROOT[i].0)
         };
         self.text(rect(28, 16, 280, 40), title, fg, 23, false);
         self.text(
             rect(310, 16, 262, 40),
-            report.map_or("ДЕМОНСТРАЦИЯ  /  01", |r| r.heading.as_str()),
+            report.map_or(
+                if v.report {
+                    "ПРЕДВАРИТЕЛЬНО"
+                } else {
+                    "ДЕМОНСТРАЦИЯ  /  01"
+                },
+                |r| r.heading.as_str(),
+            ),
             muted,
             13,
             true,
@@ -249,11 +304,22 @@ impl Canvas {
             14,
             false,
         );
-        self.text(rect(332, 60, 240, 30), "Размер", muted, 14, true);
+        self.text(
+            rect(332, 60, 240, 30),
+            if v.largest_first {
+                "Размер ↓"
+            } else {
+                "Размер"
+            },
+            muted,
+            14,
+            true,
+        );
         self.block(rect(28, 95, 544, 1), 0, line);
         let width = self.px(112) as u32;
         let first = v.row / PAGE * PAGE;
-        if data.labels.is_empty() {
+        let count = data.map_or(3, |d| d.labels.len());
+        if count == 0 {
             self.text(
                 rect(28, 148, 544, 40),
                 "Вложенных папок нет",
@@ -262,13 +328,17 @@ impl Canvas {
                 false,
             );
         }
-        for i in first..(first + PAGE).min(data.labels.len()) {
+        for offset in 0..PAGE.min(count.saturating_sub(first)) {
+            let i = first + offset;
+            let slot = report.and_then(|r| r.slot(v, i)).unwrap_or(i);
             let name = if let Some(r) = report {
-                r.snapshot.folders()[r.current(v).children()[i]].name()
+                r.snapshot.folders()[r.current(v).children()[slot]].name()
+            } else if v.report {
+                NAMES[i]
             } else {
                 v.folder.map_or(ROOT, |folder| SUB[folder])[i].0
             };
-            let y = 104 + (i - first) as i32 * 48;
+            let y = 104 + offset as i32 * 48;
             if i == v.row {
                 self.block(rect(14, y, 572, 46), 8, selected);
                 self.block(rect(14, y + 11, 3, 24), 1, fill);
@@ -277,19 +347,38 @@ impl Canvas {
             self.block(rect(29, y + 17, 21, 14), 2, 0xf1ba48);
             self.block(rect(29, y + 20, 21, 11), 2, 0xffd675);
             self.text(rect(64, y, 276, 46), name, fg, 16, false);
+            let Some(data) = data else {
+                let label = match PREVIEW.get().rows[i] {
+                    Size::Complete(n) => format_bytes(n, Language::Ru),
+                    Size::Partial(_) => "Пропуски".into(),
+                    Size::Limited => "Лимит".into(),
+                    _ => "Подсчёт…".into(),
+                };
+                self.text(rect(354, y, 218, 46), &label, muted, 16, true);
+                continue;
+            };
             let mut r = rect(352, y + 20, 112, 6);
             r.right = r.left + width as i32;
             self.block(r, 3, track);
-            if let Some(bar) = data.level.bar(i, width) {
+            if let Some(bar) = data.level.bar(slot, width) {
                 r.right = r.left + bar.pixels as i32;
                 self.block(r, 3, fill);
             }
-            self.text(rect(472, y, 100, 46), &data.labels[i], fg, 16, true);
+            self.text(rect(472, y, 100, 46), &data.labels[slot], fg, 16, true);
         }
         self.block(rect(28, 258, 544, 1), 0, line);
         let details = rect(28, 269, 544, 28);
         let hint = rect(28, 296, 544, 26);
-        if let Some(r) = report {
+        if data.is_none() {
+            let preview = PREVIEW.get();
+            let info = if preview.attempt > 1 {
+                "Дерево изменилось. Повторная проверка…"
+            } else {
+                "Проверка размеров. Пока видны предварительные данные."
+            };
+            self.text(details, info, muted, 14, false);
+            self.text(hint, "Esc отменить     ·     T тема", muted, 14, false);
+        } else if let Some(r) = report {
             let folder = r.current(v);
             let line = if let Some(id) = r.child(v, v.row) {
                 let selected = &r.snapshot.folders()[id];
@@ -308,7 +397,7 @@ impl Canvas {
             self.text(details, &line, muted, 14, false);
             self.text(
                 hint,
-                "↑ ↓ выбор   ·   Enter открыть   ·   Backspace назад   ·   T тема",
+                "Enter открыть   ·   Backspace назад   ·   S размер   ·   F5 обновить",
                 muted,
                 14,
                 false,
@@ -403,7 +492,12 @@ unsafe extern "system" fn procedure(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> 
             return LRESULT(0);
         }
         WM_DPICHANGED => resize(h, unsafe { GetDpiForWindow(h) } as i32),
-        WM_KEYDOWN => key = w.0,
+        WM_KEYDOWN => {
+            if w.0 == 83 && l.0 & (1 << 30) != 0 {
+                return LRESULT(0);
+            }
+            key = w.0;
+        }
         WM_MOUSEWHEEL if v.report => key = if (w.0 >> 16) as i16 > 0 { 38 } else { 40 },
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
             let dpi = unsafe { GetDpiForWindow(h) }.max(1) as i32;
@@ -411,7 +505,9 @@ unsafe extern "system" fn procedure(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> 
             let y = ((l.0 >> 16) as i16 as i32) * 96 / dpi;
             if (104..248).contains(&y) {
                 let row = v.row / PAGE * PAGE + ((y - 104) / 48) as usize;
-                if v.report && !REPORT.with(|r| r.get().is_some_and(|r| r.child(v, row).is_some()))
+                if v.report
+                    && !REPORT
+                        .with_borrow(|r| r.as_ref().is_some_and(|r| r.child(v, row).is_some()))
                 {
                     return LRESULT(0);
                 }
@@ -419,6 +515,12 @@ unsafe extern "system" fn procedure(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> 
                 if msg == WM_LBUTTONDBLCLK {
                     key = 13;
                 }
+            } else if (60..90).contains(&y)
+                && (332..572).contains(&x)
+                && v.report
+                && msg == WM_LBUTTONDOWN
+            {
+                key = 83;
             } else if (60..90).contains(&y) && x < 124 {
                 key = 8;
             }
@@ -426,8 +528,8 @@ unsafe extern "system" fn procedure(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> 
         _ => return unsafe { DefWindowProcW(h, msg, w, l) },
     }
     if v.report && key != 84 {
-        REPORT.with(|r| {
-            if let Some(r) = r.get() {
+        REPORT.with_borrow(|r| {
+            if let Some(r) = r.as_ref() {
                 r.input(&mut v, key);
             }
         });
@@ -457,17 +559,61 @@ unsafe extern "system" fn procedure(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> 
     LRESULT(0)
 }
 
-pub fn run(report: Option<Snapshot>) -> Result<()> {
-    if let Some(snapshot) = report {
-        let data = Report::new(snapshot)
-            .ok_or_else(|| windows::core::Error::from_hresult(E_OUTOFMEMORY))?;
-        REPORT
-            .with(|slot| slot.set(data).map_err(|_| ()))
-            .map_err(|_| windows::core::Error::from_hresult(E_UNEXPECTED))?;
-        STATE.set(View {
-            report: true,
-            ..View::default()
+// A private auto-reset event wakes the UI without polling the disk or a
+// timer. The worker holds its own reference, never a borrowed window handle.
+struct Active {
+    event: Arc<OwnedHandle>,
+    job: Job,
+}
+
+impl Active {
+    fn start(scan: Scan) -> Result<Self> {
+        // SAFETY: transfer ownership of a new, unnamed event once.
+        let event = Arc::new(unsafe {
+            OwnedHandle::from_raw_handle(CreateEventW(None, false, false, None)?.0)
         });
+        let wake = Arc::clone(&event);
+        let job = Job::start(scan, move || {
+            // SAFETY: the Arc keeps the event live through the call.
+            unsafe {
+                let _ = SetEvent(HANDLE(wake.as_raw_handle()));
+            }
+        })
+        .map_err(|_| windows::core::Error::from_hresult(E_FAIL))?;
+        Ok(Self { event, job })
+    }
+    fn wait(&self) -> Result<()> {
+        let handle = HANDLE(self.event.as_raw_handle());
+        let remaining = self.job.remaining().as_millis() as u32;
+        // SAFETY: self owns the event, and this thread services the UI.
+        let state = unsafe {
+            MsgWaitForMultipleObjectsEx(
+                Some(&[handle]),
+                remaining,
+                QS_ALLINPUT,
+                MWMO_INPUTAVAILABLE,
+            )
+        };
+        if state == WAIT_FAILED {
+            return Err(windows::core::Error::from_thread());
+        }
+        Ok(())
+    }
+}
+
+fn reset_view() {
+    REPORT.with_borrow_mut(|r| *r = None);
+    PREVIEW.set(Preview::default());
+    STATE.set(View {
+        report: true,
+        light: STATE.get().light,
+        ..View::default()
+    });
+}
+
+pub fn run(report: Option<Scan>) -> Result<()> {
+    if report.is_some() {
+        reset_view();
     }
     // SAFETY: one UI thread with its own window, class, and message loop.
     unsafe {
@@ -504,107 +650,75 @@ pub fn run(report: Option<Snapshot>) -> Result<()> {
         )?;
         resize(h, GetDpiForWindow(h) as i32);
         let _ = ShowWindow(h, SW_SHOW);
+        let _ = UpdateWindow(h);
+        message_loop(h, report)
+    }
+}
+
+fn message_loop(h: HWND, report: Option<Scan>) -> Result<()> {
+    // SAFETY: this thread created h. Workers use only an unnamed event.
+    unsafe {
         let mut msg = MSG::default();
+        let mut active = report.map(Active::start).transpose()?;
         loop {
-            match GetMessageW(&mut msg, None, 0, 0).0 {
-                -1 => return Err(windows::core::Error::from_thread()),
-                0 => return Ok(()),
-                _ => {
-                    let _ = TranslateMessage(&msg);
-                    DispatchMessageW(&msg);
+            let was_busy = active.is_some();
+            if let Some(work) = &mut active {
+                work.wait()?;
+                match work.job.poll() {
+                    Ok(Update::Idle) => {}
+                    Ok(Update::Waiting(progress)) => {
+                        PREVIEW.set(progress);
+                        let _ = InvalidateRect(Some(h), None, false);
+                    }
+                    Ok(Update::Ready(snapshot)) => {
+                        let next = Report::new(snapshot)
+                            .ok_or_else(|| windows::core::Error::from_hresult(E_OUTOFMEMORY))?;
+                        REPORT.with_borrow_mut(|r| *r = Some(Rc::new(next)));
+                        active = None;
+                        let _ = InvalidateRect(Some(h), None, false);
+                    }
+                    Err(reason) => {
+                        let _ = DestroyWindow(h);
+                        eprintln!("STOP: {reason}");
+                        return Err(windows::core::Error::from_hresult(E_FAIL));
+                    }
+                }
+                if !PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    continue;
+                }
+                if msg.message == WM_QUIT {
+                    return Ok(());
+                }
+            } else {
+                match GetMessageW(&mut msg, None, 0, 0).0 {
+                    -1 => return Err(windows::core::Error::from_thread()),
+                    0 => return Ok(()),
+                    _ => {}
                 }
             }
+            if msg.hwnd == h && msg.message == WM_KEYDOWN {
+                if was_busy && msg.wParam.0 == 27 {
+                    let _ = DestroyWindow(h);
+                    return Ok(());
+                }
+                if let Some(scan) = report
+                    && msg.wParam.0 == 116
+                    && msg.lParam.0 & (1 << 30) == 0
+                    && !was_busy
+                {
+                    reset_view();
+                    let _ = InvalidateRect(Some(h), None, false);
+                    let _ = UpdateWindow(h);
+                    active = Some(Active::start(scan)?);
+                    continue;
+                }
+            }
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
         }
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use folder_meter::{scan::Reading, snapshot::Builder};
-    fn complete(sizes: [u128; 3]) -> [Reading; 3] {
-        sizes.map(|size| Reading {
-            size: Size::Complete(size),
-            ..Reading::default()
-        })
-    }
-    #[test]
-    fn report_navigates_multiple_pages_and_restores_selection() {
-        let mut builder = Builder::lab();
-        for n in 1..=5 {
-            let id = builder.enter(1, &[48 + n]).unwrap();
-            builder.add_file(id, n.into()).unwrap();
-        }
-        let r = Report::new(builder.finish(complete([15, 0, 0])).unwrap()).unwrap();
-        let mut v = View {
-            report: true,
-            ..View::default()
-        };
-        r.input(&mut v, 13);
-        assert_eq!(v.folder, Some(1));
-        r.input(&mut v, 34);
-        assert_eq!(v.row, 3);
-        assert_eq!(r.levels[1].level.bar(3, 150).unwrap().pixels, 40);
-        r.input(&mut v, 40);
-        r.input(&mut v, 13);
-        assert_eq!(r.current(v).direct(), 5);
-        assert!(r.current(v).children().is_empty());
-        r.input(&mut v, 13);
-        r.input(&mut v, 8);
-        assert_eq!((v.folder, v.row), (Some(1), 4));
-        r.input(&mut v, 27);
-        assert_eq!((v.folder, v.row), (None, 0));
-    }
-    #[test]
-    fn native_report_paints_proportional_bars_on_memory_bitmap() {
-        let mut b = Builder::lab();
-        b.add_file(1, 8192).unwrap();
-        b.add_file(2, 2048).unwrap();
-        let r = Report::new(b.finish(complete([8192, 2048, 0])).unwrap()).unwrap();
-        assert_eq!(r.levels[0].labels, ["8 КиБ", "2 КиБ", "0 Б"]);
-        // SAFETY: local memory DC with a 32-bit DIB. No screen pixels or
-        // Explorer windows are accessed. Restore the DC before cleanup.
-        unsafe {
-            let dc = CreateCompatibleDC(None);
-            assert!(!dc.is_invalid());
-            let mut info = BITMAPINFO::default();
-            info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
-            info.bmiHeader.biWidth = 600;
-            info.bmiHeader.biHeight = -338;
-            info.bmiHeader.biPlanes = 1;
-            info.bmiHeader.biBitCount = 32;
-            let mut pixels = std::ptr::null_mut();
-            let bmp =
-                CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut pixels, None, 0).unwrap();
-            let previous = SelectObject(dc, bmp.into());
-            let canvas = Canvas { dc, dpi: 96 };
-            let mut actual = vec![];
-            for light in [false, true] {
-                canvas.table(
-                    canvas.rect(0, 0, 600, 338),
-                    View {
-                        report: true,
-                        light,
-                        ..View::default()
-                    },
-                    &r.levels[0],
-                    Some(&r),
-                );
-                for (x, y) in [(385, 127), (450, 127), (360, 175), (385, 175), (360, 223)] {
-                    actual.push(GetPixel(dc, x, y));
-                }
-            }
-            SelectObject(dc, previous);
-            let _ = DeleteObject(bmp.into());
-            let _ = DeleteDC(dc);
-            assert_eq!(
-                actual,
-                [
-                    0xce7485, 0x49343b, 0xce7485, 0x49343b, 0x49343b, 0x993f55, 0xf0dfe3, 0x993f55,
-                    0xf0dfe3, 0xf0dfe3
-                ]
-                .map(color)
-            );
-        }
-    }
-}
+#[path = "demo/tests.rs"]
+mod tests;

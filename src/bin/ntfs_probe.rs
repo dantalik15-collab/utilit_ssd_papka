@@ -23,8 +23,8 @@ fn main() -> std::process::ExitCode {
     if report || flag("--tree-d") {
         println!("Тестовый снимок D:\\FolderMeterLab. До завершения данные предварительные.");
         let result = if report {
-            common::with_timeout(ntfs::tree::report, 15).and_then(|snapshot| {
-                demo::run(Some(snapshot)).map_err(|_| "не удалось открыть отчёт")
+            common::ordinary_user().and_then(|()| {
+                demo::run(Some(ntfs::tree::report)).map_err(|_| "отчёт остановлен или недоступен")
             })
         } else {
             common::with_timeout(ntfs::tree::measure, 15)

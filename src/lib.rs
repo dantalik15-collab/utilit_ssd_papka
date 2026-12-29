@@ -4,6 +4,7 @@
 
 pub mod binding;
 pub mod overlay;
+pub mod progress;
 pub mod records;
 pub mod scan;
 pub mod snapshot;
