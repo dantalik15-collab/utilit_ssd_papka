@@ -219,11 +219,22 @@ fn verify(
     entry: Entry,
 ) -> Check<()> {
     let id = identify(h, dir)?;
-    if id.VolumeSerialNumber != volume
-        || id.FileId.Identifier != entry.id
-        || lookup(parent, name, dir)? != entry
-    {
-        return Err("object changed");
+    if id.VolumeSerialNumber != volume || id.FileId.Identifier != entry.id {
+        return Err("object identity changed");
+    }
+    let current = lookup(parent, name, dir)?;
+    // A directory's parent index is an identity check, not a clock. Sample
+    // change times on the live handles and compare like with like.
+    if dir {
+        if entry.id != current.id || entry.attrs != current.attrs || entry.tag != current.tag {
+            return Err("directory membership changed");
+        }
+        let basic = info!(h, FileBasicInfo, FILE_BASIC_INFO);
+        if basic.FileAttributes != current.attrs {
+            return Err("directory attributes changed");
+        }
+    } else if current != entry {
+        return Err("file entry changed");
     }
     Ok(())
 }
@@ -285,6 +296,22 @@ fn measure_lab(root: &Owned) -> Check<u64> {
 mod tests {
     use super::*;
     use std::{fs::OpenOptions, os::windows::fs::OpenOptionsExt};
+    #[test]
+    fn native_hosted_runner_volume_metadata() {
+        // CI only. Open the root of the runner's checkout drive for metadata.
+        // Do not list entries, create a lab directory or accept a custom path.
+        if std::env::var("FOLDER_METER_CHECK_RUNNER_VOLUME").as_deref() != Ok("1") {
+            return;
+        }
+        assert!(
+            env!("CARGO_MANIFEST_DIR").starts_with(r"D:\")
+                || env!("CARGO_MANIFEST_DIR").starts_with("D:")
+        );
+        let (target, root) = lab_root().expect("runner volume check");
+        assert_eq!(device().unwrap(), target);
+        identify(&root, true).unwrap();
+        println!("LAB_VOLUME root verified");
+    }
     #[test]
     fn native_relative_open_on_checkout_fixture() {
         // Only the checkout fixture. Does not use D:, Explorer or a user-supplied path.

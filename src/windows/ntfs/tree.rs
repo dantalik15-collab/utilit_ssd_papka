@@ -29,7 +29,7 @@ impl Frame {
         }
     }
     fn validate(&self, volume: u64) -> Check<()> {
-        same(&self.handle, self.entry, volume, true)
+        validate_directory(&self.handle, self.entry, volume)
     }
     fn refill(&mut self) -> Check<bool> {
         let class = if self.first {
@@ -59,15 +59,29 @@ impl Frame {
     }
 }
 
-fn same(h: &Owned, entry: Entry, volume: u64, directory: bool) -> Check<()> {
+fn observe(h: &Owned, mut entry: Entry, volume: u64, directory: bool) -> Check<Entry> {
     let id = identify(h, directory)?;
     let basic = info!(h, FileBasicInfo, FILE_BASIC_INFO);
-    if id.VolumeSerialNumber != volume
-        || id.FileId.Identifier != entry.id
-        || basic.ChangeTime != entry.change
-        || basic.FileAttributes != entry.attrs
-    {
-        return Err("entry changed");
+    if id.VolumeSerialNumber != volume || id.FileId.Identifier != entry.id {
+        return Err("unexpected file identity");
+    }
+    if basic.FileAttributes != entry.attrs {
+        return Err("unexpected attributes");
+    }
+    if directory {
+        #[cfg(test)]
+        if entry.change != basic.ChangeTime {
+            eprintln!("LAB_DIRECTORY parent time differs from handle");
+        }
+        entry.change = basic.ChangeTime;
+    } else if basic.ChangeTime != entry.change {
+        return Err("file timestamp changed");
+    }
+    Ok(entry)
+}
+fn validate_directory(h: &Owned, stamp: Entry, volume: u64) -> Check<()> {
+    if observe(h, stamp, volume, true)?.change != stamp.change {
+        return Err("directory changed during measurement");
     }
     Ok(())
 }
@@ -86,7 +100,7 @@ impl Branch {
             name: &wide,
             directory: true,
         })?;
-        same(&meta, entry, vol, true)?;
+        let entry = observe(&meta, entry, vol, true)?;
         let h = for_listing(&meta)?;
         verify(parent, &h, name, true, vol, entry)?;
         Ok(Self {
@@ -156,7 +170,7 @@ impl Branch {
                 name,
                 directory,
             })?;
-            same(&h, entry, s.volume, directory)?;
+            let entry = observe(&h, entry, s.volume, directory)?;
             s.check()?;
             if directory {
                 let listing = for_listing(&h)?;
@@ -200,6 +214,7 @@ impl<'a> Session<'a> {
         let volume = id.VolumeSerialNumber;
         let lab = lookup(root, LAB, true)?;
         let meta = open(Some(root), LAB, true)?;
+        let lab = observe(&meta, lab, volume, true)?;
         verify(root, &meta, LAB, true, volume, lab)?;
         let folder = for_listing(&meta)?;
         let watch = Watch::start(&meta)?;
@@ -226,6 +241,7 @@ impl<'a> Session<'a> {
     fn boundary(&self) -> Check<()> {
         self.check()?;
         verify(self.root, &self.folder, LAB, true, self.volume, self.lab)?;
+        validate_directory(&self.folder, self.lab, self.volume)?;
         self.check()
     }
     fn publishable(&self) -> Check<()> {
@@ -265,7 +281,7 @@ impl<'a> Session<'a> {
     }
 }
 
-pub fn measure() -> Check<()> {
+pub fn measure() -> Check<[Reading; 3]> {
     // SAFETY: applies to this diagnostic worker only, which exits after the run.
     unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN) }
         .map_err(|_| "background priority")?;
@@ -293,7 +309,7 @@ pub fn measure() -> Check<()> {
     }
     session.publishable()?;
     println!("Снимок завершён. Дальнейшие изменения не отслеживаются.");
-    Ok(())
+    Ok(rows)
 }
 
 #[cfg(test)]
@@ -467,6 +483,20 @@ mod tests {
                 .is_err()
         );
     }
+    #[test]
+    fn native_renamed_root_rejects_cached_sizes() {
+        let f = Fixture::create("rename");
+        let root = f.handle();
+        let mut session = Session::start(&root, None).unwrap();
+        let _ = session.read(|_, _| {}).unwrap();
+        let lab = f.root.join(LAB);
+        let other = f.root.join("moved");
+        fs::rename(&lab, &other).unwrap();
+        let invalid = session.read(|_, _| panic!("published moved root"));
+        fs::rename(&other, &lab).unwrap();
+        assert!(invalid.is_err());
+    }
+
     #[test]
     fn native_extra_link_is_partial_and_never_cached() {
         let mut f = Fixture::create("link");

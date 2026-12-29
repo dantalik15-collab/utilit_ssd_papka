@@ -1,6 +1,7 @@
-//! Standalone design preview. No shell, scanner, background work or timers.
+//! Standalone demo or immutable lab report. No I/O in the UI thread.
+use folder_meter::binding::NAMES;
 use folder_meter::{Language, Level, Size, format_bytes};
-use std::cell::Cell;
+use std::cell::{Cell, OnceCell};
 use windows::{
     Win32::{
         Foundation::*,
@@ -31,6 +32,7 @@ struct View {
     folder: Option<usize>,
     row: usize,
     light: bool,
+    report: bool,
 }
 struct Prepared {
     level: Level,
@@ -48,7 +50,31 @@ impl Prepared {
         })
     }
 }
+struct Report {
+    data: Prepared,
+    heading: String,
+    details: [String; 3],
+}
+impl Report {
+    fn new(bytes: [u128; 3]) -> Option<Self> {
+        let rows = std::array::from_fn(|i| (NAMES[i], bytes[i]));
+        let data = Prepared::new(&rows)?;
+        // SAFETY: GetLocalTime returns a value and needs no external buffer.
+        let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+        let heading = format!(
+            "СНИМОК  ·  {:02}.{:02}  {:02}:{:02}:{:02}",
+            t.wDay, t.wMonth, t.wHour, t.wMinute, t.wSecond
+        );
+        let details = std::array::from_fn(|i| format!("{}   ·   {} Б", NAMES[i], bytes[i]));
+        Some(Self {
+            data,
+            heading,
+            details,
+        })
+    }
+}
 thread_local! {
+    static REPORT:OnceCell<Report>=const {OnceCell::new()};
     static STATE:Cell<View>=Cell::default();
     static EXAMPLES:[Option<Prepared>;4]=[&ROOT,&SUB[0],&SUB[1],&SUB[2]].map(Prepared::new);
 }
@@ -135,6 +161,29 @@ impl Canvas {
         }
     }
     fn draw(&self, bounds: RECT, v: View) {
+        if v.report {
+            REPORT.with(|report| {
+                if let Some(r) = report.get() {
+                    self.table(bounds, v, &r.data, NAMES, Some(r));
+                }
+            });
+        } else {
+            EXAMPLES.with(|sets| {
+                let names = v.folder.map_or(ROOT, |i| SUB[i]).map(|(name, _)| name);
+                if let Some(data) = &sets[v.folder.map_or(0, |i| i + 1)] {
+                    self.table(bounds, v, data, names, None);
+                }
+            });
+        }
+    }
+    fn table(
+        &self,
+        bounds: RECT,
+        v: View,
+        data: &Prepared,
+        names: [&str; 3],
+        report: Option<&Report>,
+    ) {
         let (bg, fg, muted, line, selected, track, fill) = if v.light {
             (
                 0xffffff, 0x231f23, 0x645d62, 0xeee9eb, 0xf9f3f5, 0xf0dfe3, 0x993f55,
@@ -144,18 +193,17 @@ impl Canvas {
                 0x1d1c20, 0xf9f7f8, 0xbfb9c0, 0x39363b, 0x30292f, 0x49343b, 0xce7485,
             )
         };
-        let rows = if let Some(i) = v.folder {
-            &SUB[i]
-        } else {
-            &ROOT
-        };
         let rect = |x, y, w, h| self.rect(x, y, w, h);
         self.block(bounds, 0, bg);
-        let title = v.folder.map_or("Размер папок", |i| ROOT[i].0);
+        let title = if v.report {
+            "FolderMeterLab"
+        } else {
+            v.folder.map_or("Размер папок", |i| ROOT[i].0)
+        };
         self.text(rect(28, 16, 280, 40), title, fg, 23, false);
         self.text(
             rect(310, 16, 262, 40),
-            "ДЕМОНСТРАЦИЯ  /  01",
+            report.map_or("ДЕМОНСТРАЦИЯ  /  01", |r| r.heading.as_str()),
             muted,
             13,
             true,
@@ -174,34 +222,31 @@ impl Canvas {
         self.text(rect(332, 60, 240, 30), "Размер", muted, 14, true);
         self.block(rect(28, 95, 544, 1), 0, line);
         let width = self.px(112) as u32;
-        EXAMPLES.with(|sets| {
-            let Some(data) = &sets[v.folder.map_or(0, |i| i + 1)] else {
-                return;
-            };
-            for (i, &(name, _)) in rows.iter().enumerate() {
-                let y = 104 + i as i32 * 48;
-                if i == v.row {
-                    self.block(rect(14, y, 572, 46), 8, selected);
-                    self.block(rect(14, y + 11, 3, 24), 1, fill);
-                }
-                self.block(rect(29, y + 14, 11, 8), 2, 0xe3a43e);
-                self.block(rect(29, y + 17, 21, 14), 2, 0xf1ba48);
-                self.block(rect(29, y + 20, 21, 11), 2, 0xffd675);
-                self.text(rect(64, y, 234, 46), name, fg, 16, false);
-                let mut r = rect(352, y + 20, 112, 6);
-                r.right = r.left + width as i32;
-                self.block(r, 3, track);
-                if let Some(bar) = data.level.bar(i, width) {
-                    r.right = r.left + bar.pixels as i32;
-                    self.block(r, 3, fill);
-                }
-                self.text(rect(472, y, 100, 46), &data.labels[i], fg, 16, true);
+        for (i, name) in names.into_iter().enumerate() {
+            let y = 104 + i as i32 * 48;
+            if i == v.row {
+                self.block(rect(14, y, 572, 46), 8, selected);
+                self.block(rect(14, y + 11, 3, 24), 1, fill);
             }
-        });
+            self.block(rect(29, y + 14, 11, 8), 2, 0xe3a43e);
+            self.block(rect(29, y + 17, 21, 14), 2, 0xf1ba48);
+            self.block(rect(29, y + 20, 21, 11), 2, 0xffd675);
+            self.text(rect(64, y, 234, 46), name, fg, 16, false);
+            let mut r = rect(352, y + 20, 112, 6);
+            r.right = r.left + width as i32;
+            self.block(r, 3, track);
+            if let Some(bar) = data.level.bar(i, width) {
+                r.right = r.left + bar.pixels as i32;
+                self.block(r, 3, fill);
+            }
+            self.text(rect(472, y, 100, 46), &data.labels[i], fg, 16, true);
+        }
         self.block(rect(28, 258, 544, 1), 0, line);
         self.text(
             rect(28, 269, 544, 28),
-            if v.folder.is_none() {
+            if let Some(report) = report {
+                &report.details[v.row]
+            } else if v.folder.is_none() {
                 "Двойной щелчок или Enter — открыть папку     ·     T — тема"
             } else {
                 "Backspace — назад     ·     T — тема"
@@ -212,7 +257,11 @@ impl Canvas {
         );
         self.text(
             rect(28, 296, 544, 26),
-            "Пример с заданными размерами. Диск не сканируется.",
+            if v.report {
+                "Снимок трёх папок без обновления     ·     ↑ ↓ выбор     ·     T тема"
+            } else {
+                "Пример с заданными размерами. Диск не сканируется."
+            },
             muted,
             14,
             false,
@@ -307,7 +356,7 @@ unsafe extern "system" fn procedure(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> 
         38 => v.row = (v.row + 2) % 3,
         40 => v.row = (v.row + 1) % 3,
         84 => v.light = !v.light,
-        13 if v.folder.is_none() => {
+        13 if !v.report && v.folder.is_none() => {
             v.folder = Some(v.row);
             v.row = 0;
         }
@@ -327,7 +376,18 @@ unsafe extern "system" fn procedure(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> 
     LRESULT(0)
 }
 
-pub fn run() -> Result<()> {
+pub fn run(report: Option<[u128; 3]>) -> Result<()> {
+    if let Some(bytes) = report {
+        let data =
+            Report::new(bytes).ok_or_else(|| windows::core::Error::from_hresult(E_OUTOFMEMORY))?;
+        REPORT
+            .with(|slot| slot.set(data).map_err(|_| ()))
+            .map_err(|_| windows::core::Error::from_hresult(E_UNEXPECTED))?;
+        STATE.set(View {
+            report: true,
+            ..View::default()
+        });
+    }
     // SAFETY: one UI thread with its own window, class, and message loop.
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)?;
@@ -346,7 +406,11 @@ pub fn run() -> Result<()> {
         let h = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             class.lpszClassName,
-            w!("Размер папок  ·  Демо"),
+            if report.is_some() {
+                w!("Размер папок  ·  Снимок NTFS")
+            } else {
+                w!("Размер папок  ·  Демо")
+            },
             STYLE,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
@@ -369,6 +433,61 @@ pub fn run() -> Result<()> {
                     DispatchMessageW(&msg);
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn native_report_paints_proportional_bars_on_memory_bitmap() {
+        let r = Report::new([8192, 2048, 0]).unwrap();
+        assert_eq!(r.data.labels, ["8 КиБ", "2 КиБ", "0 Б"]);
+        // SAFETY: local memory DC with a 32-bit DIB. No screen pixels or
+        // Explorer windows are accessed. Restore the DC before cleanup.
+        unsafe {
+            let dc = CreateCompatibleDC(None);
+            assert!(!dc.is_invalid());
+            let mut info = BITMAPINFO::default();
+            info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+            info.bmiHeader.biWidth = 600;
+            info.bmiHeader.biHeight = -338;
+            info.bmiHeader.biPlanes = 1;
+            info.bmiHeader.biBitCount = 32;
+            let mut pixels = std::ptr::null_mut();
+            let bmp =
+                CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut pixels, None, 0).unwrap();
+            let previous = SelectObject(dc, bmp.into());
+            let canvas = Canvas { dc, dpi: 96 };
+            let mut actual = vec![];
+            for light in [false, true] {
+                canvas.table(
+                    canvas.rect(0, 0, 600, 338),
+                    View {
+                        report: true,
+                        light,
+                        ..View::default()
+                    },
+                    &r.data,
+                    NAMES,
+                    Some(&r),
+                );
+                for (x, y) in [(385, 127), (450, 127), (360, 175), (385, 175), (360, 223)] {
+                    actual.push(GetPixel(dc, x, y));
+                }
+            }
+            SelectObject(dc, previous);
+            let _ = DeleteObject(bmp.into());
+            let _ = DeleteDC(dc);
+            assert_eq!(
+                actual,
+                [
+                    0xce7485, 0x49343b, 0xce7485, 0x49343b, 0x49343b, 0x993f55, 0xf0dfe3, 0x993f55,
+                    0xf0dfe3, 0xf0dfe3
+                ]
+                .map(color)
+            );
         }
     }
 }

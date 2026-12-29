@@ -9,7 +9,7 @@ mod demo;
 
 #[cfg(windows)]
 fn main() -> std::process::ExitCode {
-    if common::ordinary_user().is_ok() && demo::run().is_ok() {
+    if common::ordinary_user().is_ok() && demo::run(None).is_ok() {
         std::process::ExitCode::SUCCESS
     } else {
         std::process::ExitCode::FAILURE
