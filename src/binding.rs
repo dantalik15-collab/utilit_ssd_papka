@@ -14,7 +14,7 @@ pub struct Bounds {
     pub bottom: i32,
 }
 impl Bounds {
-    fn contains(self, r: Self) -> bool {
+    pub(crate) fn contains(self, r: Self) -> bool {
         r.left < r.right
             && r.top < r.bottom
             && self.left <= r.left
@@ -22,7 +22,7 @@ impl Bounds {
             && self.top <= r.top
             && r.bottom <= self.bottom
     }
-    fn outside(self, r: Self) -> bool {
+    pub(crate) fn outside(self, r: Self) -> bool {
         self.right <= r.left || r.right <= self.left || self.bottom <= r.top || r.bottom <= self.top
     }
 }

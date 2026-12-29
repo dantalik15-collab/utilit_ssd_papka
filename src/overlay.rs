@@ -1,0 +1,91 @@
+//! Geometry and freshness for the opt-in lab overlay. No native handles
+//! are dereferenced here. All coordinates are physical screen pixels.
+use crate::binding::{Bounds, Check, MAX_AGE};
+use std::time::Duration;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Frame {
+    pub window: isize,
+    pub pid: u32,
+    pub born: u64,
+    pub rect: Bounds,
+    pub view: isize,
+    pub viewport: Bounds,
+    pub dpi: u32,
+    pub cells: [Bounds; 3],
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Plan {
+    pub strip: Bounds,
+    pub width: i32,
+    pub height: i32,
+    pub padding: i32,
+    pub track: i32,
+    pub thickness: i32,
+}
+
+impl Frame {
+    pub fn plan(&self, text_width: i32, text_height: i32) -> Check<Plan> {
+        if !(96..=480).contains(&self.dpi)
+            || !self.rect.contains(self.viewport)
+            || text_width <= 0
+            || text_height <= 0
+        {
+            return Err("unsupported display or font");
+        }
+        let dip = |n: i32| (n * self.dpi as i32 + 48) / 96;
+        let mut strip = self.cells[0];
+        let thickness = dip(6);
+        for (i, &cell) in self.cells.iter().enumerate() {
+            if !self.viewport.contains(cell)
+                || cell.left != strip.left
+                || cell.right != strip.right
+                || cell.bottom.saturating_sub(cell.top) < text_height.max(thickness)
+                || self.cells[..i].iter().any(|other| !other.outside(cell))
+            {
+                return Err("clipped or overlapping rows");
+            }
+            strip.top = strip.top.min(cell.top);
+            strip.bottom = strip.bottom.max(cell.bottom);
+        }
+        let width = strip.right.saturating_sub(strip.left);
+        let height = strip.bottom.saturating_sub(strip.top);
+        if width > 2048 || height > 1024 || width * height > 262144 {
+            return Err("overlay exceeds bitmap budget");
+        }
+        let padding = dip(4);
+        if text_width > width - 2 * padding {
+            return Err("widen Size column");
+        }
+        let available = width - 2 * padding - text_width - dip(8);
+        let track = if available >= dip(48) {
+            available.min(dip(112))
+        } else {
+            0
+        };
+        Ok(Plan {
+            strip,
+            width,
+            height,
+            padding,
+            track,
+            thickness,
+        })
+    }
+}
+
+/// A renewal cannot revive an expired overlay. Callers drop the layer on
+/// any error. Both timestamps are relative to the same monotonic origin.
+pub fn renew(
+    previous: &Frame,
+    next: &Frame,
+    old_start: Duration,
+    new_start: Duration,
+    now: Duration,
+) -> Check<()> {
+    if previous != next || new_start <= old_start || now < new_start || now - old_start >= MAX_AGE {
+        return Err("overlay changed or expired");
+    }
+    Ok(())
+}

@@ -46,7 +46,7 @@ impl Drop for Pidl {
     }
 }
 
-fn read(top: HWND, pid: u32) -> Check<Shell> {
+fn read(top: HWND, pid: u32, overlay: bool) -> Check<Shell> {
     // SAFETY: STA initialized by the caller. All COM objects are local and
     // dropped before CoUninitialize. No strings from UIA are used as paths.
     unsafe {
@@ -99,6 +99,9 @@ fn read(top: HWND, pid: u32) -> Check<Shell> {
             || view.ItemCount(SVGIO_ALLVIEW).map_err(|_| "row count")? != NAMES.len() as i32
         {
             return Err("expected Details with three visible folders");
+        }
+        if overlay && view.ItemCount(SVGIO_SELECTION).map_err(|_| "selection")? != 0 {
+            return Err("clear selection");
         }
         let folder: IPersistFolder2 = view.GetFolder().map_err(|_| "folder identity")?;
         let parent = Pidl::new(folder.GetCurFolder().map_err(|_| "current folder")?)?;
@@ -173,7 +176,7 @@ fn read(top: HWND, pid: u32) -> Check<Shell> {
         })
     }
 }
-pub fn sample(hwnd: isize, pid: u32) -> Check<Shell> {
+pub fn sample(hwnd: isize, pid: u32, overlay: bool) -> Check<Shell> {
     // Short-lived STA confined to a single request. MTA caller has an outer timeout.
     std::thread::Builder::new()
         .spawn(move || {
@@ -188,7 +191,7 @@ pub fn sample(hwnd: isize, pid: u32) -> Check<Shell> {
                 CoInitializeEx(None, COINIT_APARTMENTTHREADED)
                     .ok()
                     .map_err(|_| "STA initialization")?;
-                let result = read(HWND(hwnd as *mut _), pid);
+                let result = read(HWND(hwnd as *mut _), pid, overlay);
                 CoUninitialize();
                 result
             }

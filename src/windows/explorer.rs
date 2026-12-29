@@ -251,6 +251,9 @@ fn snapshot(api: &IUIAutomation2, view: isize, pid: u32) -> Check<Layout> {
     }
 }
 pub fn measure() -> Check<[Bounds; 3]> {
+    Ok(capture(false)?.cells)
+}
+pub fn capture(overlay: bool) -> Check<folder_meter::overlay::Frame> {
     // SAFETY: separate MTA thread. COM interfaces drop before the guard.
     unsafe {
         if SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
@@ -282,17 +285,39 @@ pub fn measure() -> Check<[Bounds; 3]> {
         }
         Ok(())
     };
-    let first = shell::sample(initial.window.0 as isize, initial.pid)?;
+    let first = shell::sample(initial.window.0 as isize, initial.pid, overlay)?;
     check()?;
     let a = snapshot(&api, first.view, initial.pid)?;
     binding::bind(&first, &a)?;
     check()?;
     let b = snapshot(&api, first.view, initial.pid)?;
     check()?;
-    let last = shell::sample(initial.window.0 as isize, initial.pid)?;
+    let last = shell::sample(initial.window.0 as isize, initial.pid, overlay)?;
     if volume::device()? != target {
         return Err("drive changed");
     }
     check()?;
-    binding::confirm(&first, &last, &a, &b, started.elapsed())
+    let cells = binding::confirm(&first, &last, &a, &b, started.elapsed())?;
+    let RECT {
+        left,
+        top,
+        right,
+        bottom,
+    } = initial.rect;
+    Ok(folder_meter::overlay::Frame {
+        window: initial.window.0 as isize,
+        pid: initial.pid,
+        born: (u64::from(initial.born.dwHighDateTime) << 32)
+            | u64::from(initial.born.dwLowDateTime),
+        rect: Bounds {
+            left,
+            top,
+            right,
+            bottom,
+        },
+        view: first.view,
+        viewport: first.bounds,
+        dpi: unsafe { GetDpiForWindow(initial.window) },
+        cells,
+    })
 }

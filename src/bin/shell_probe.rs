@@ -13,16 +13,42 @@ mod shell;
 mod volume;
 
 #[cfg(windows)]
+#[path = "../windows/layer.rs"]
+mod layer;
+#[cfg(windows)]
+#[path = "../windows/overlay.rs"]
+mod overlay;
+#[cfg(windows)]
 fn main() -> std::process::ExitCode {
-    if !std::env::args_os()
-        .skip(1)
-        .eq(["--lab"].map(std::ffi::OsString::from))
-    {
-        eprintln!("Lab only. Read README.md before using --lab.");
-        return std::process::ExitCode::FAILURE;
+    let mut args = std::env::args_os().skip(1);
+    let theme = match (
+        args.next().as_deref().and_then(std::ffi::OsStr::to_str),
+        args.next(),
+    ) {
+        (Some("--lab"), None) => None,
+        (Some("--overlay-light"), None) => Some(true),
+        (Some("--overlay-dark"), None) => Some(false),
+        _ => {
+            eprintln!(
+                "Lab only. Read LAB.ru.md before using --lab, --overlay-dark or --overlay-light."
+            );
+            return std::process::ExitCode::FAILURE;
+        }
+    };
+    if theme.is_some() {
+        println!("Simulated values only. Clear selection and move the pointer off the rows.");
     }
     println!("Switch to FolderMeterLab in Explorer within 5 seconds.");
     std::thread::sleep(std::time::Duration::from_secs(5));
+    if let Some(light) = theme {
+        return match overlay::run(light) {
+            Ok(()) => std::process::ExitCode::SUCCESS,
+            Err(reason) => {
+                eprintln!("STOP: {reason}");
+                std::process::ExitCode::FAILURE
+            }
+        };
+    }
     match common::bounded(explorer::measure) {
         Ok(cells) => {
             for (name, cell) in explorer::NAMES.iter().zip(cells) {
