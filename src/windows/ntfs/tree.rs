@@ -1,0 +1,470 @@
+//! Bounded NTFS experiment, isolated from the Explorer process and the demo.
+use super::{watch::Watch, *};
+use folder_meter::{
+    Language, Size,
+    binding::NAMES,
+    format_bytes,
+    scan::{self, Cache, Reading, Step},
+};
+use std::time::{Duration, Instant};
+use windows::Win32::System::Threading::{
+    GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN,
+};
+
+struct Frame {
+    handle: Owned,
+    entry: Entry,
+    page: Box<Page>,
+    offset: usize,
+    first: bool,
+}
+impl Frame {
+    fn new(handle: Owned, entry: Entry) -> Self {
+        Self {
+            handle,
+            entry,
+            page: Box::new(Page([0; 16384])),
+            offset: 16384,
+            first: true,
+        }
+    }
+    fn validate(&self, volume: u64) -> Check<()> {
+        same(&self.handle, self.entry, volume, true)
+    }
+    fn refill(&mut self) -> Check<bool> {
+        let class = if self.first {
+            FileIdExtdDirectoryRestartInfo
+        } else {
+            FileIdExtdDirectoryInfo
+        };
+        self.page.0.fill(0);
+        // SAFETY: this cursor owns the only enumerator on a synchronous handle.
+        let result = unsafe {
+            GetFileInformationByHandleEx(
+                self.handle.0,
+                class,
+                self.page.0.as_mut_ptr().cast(),
+                self.page.0.len() as u32,
+            )
+        };
+        match result {
+            Ok(()) => {
+                self.first = false;
+                self.offset = 0;
+                Ok(true)
+            }
+            Err(e) if e.code() == ERROR_NO_MORE_FILES.to_hresult() => Ok(false),
+            Err(_) => Err("incomplete directory listing"),
+        }
+    }
+}
+
+fn same(h: &Owned, entry: Entry, volume: u64, directory: bool) -> Check<()> {
+    let id = identify(h, directory)?;
+    let basic = info!(h, FileBasicInfo, FILE_BASIC_INFO);
+    if id.VolumeSerialNumber != volume
+        || id.FileId.Identifier != entry.id
+        || basic.ChangeTime != entry.change
+        || basic.FileAttributes != entry.attrs
+    {
+        return Err("entry changed");
+    }
+    Ok(())
+}
+
+struct Branch {
+    stack: Vec<Frame>,
+    visited: u32,
+}
+impl Branch {
+    fn start(parent: &Owned, slot: usize, vol: u64) -> Check<Self> {
+        let name = NAMES[slot];
+        let entry = lookup(parent, name, true)?;
+        let wide: Vec<_> = name.encode_utf16().collect();
+        let meta = native_open(Request::Metadata {
+            parent: Some(parent),
+            name: &wide,
+            directory: true,
+        })?;
+        same(&meta, entry, vol, true)?;
+        let h = for_listing(&meta)?;
+        verify(parent, &h, name, true, vol, entry)?;
+        Ok(Self {
+            stack: vec![Frame::new(h, entry)],
+            visited: 0,
+        })
+    }
+
+    fn advance(&mut self, s: &Session<'_>) -> Check<Step> {
+        let mut name_buf = [0u16; 255];
+        loop {
+            s.check()?;
+            let Some(frame) = self.stack.last() else {
+                return Ok(Step::End);
+            };
+            if frame.offset == frame.page.0.len() {
+                // Keep lookup() off the active cursor. Rewinding an ancestor's
+                // enumerator here would count entries twice.
+                s.boundary()?;
+                for ancestor in &self.stack {
+                    ancestor.validate(s.volume)?;
+                }
+                let frame = self.stack.last_mut().ok_or("lost cursor")?;
+                if !frame.refill()? {
+                    frame.validate(s.volume)?;
+                    self.stack.pop();
+                    continue;
+                }
+            }
+            let frame = self.stack.last_mut().ok_or("lost page")?;
+            let mut rest = &frame.page.0[frame.offset..];
+            let (entry, name) =
+                records::next(&mut rest, &mut name_buf).map_err(|_| "invalid directory record")?;
+            frame.offset = frame.page.0.len() - rest.len();
+            if matches!(name, [46] | [46, 46]) {
+                continue;
+            }
+            if !records::component(name) {
+                return Err("invalid component");
+            }
+            if self.visited >= scan::MAX_ENTRIES {
+                return Ok(Step::Limit);
+            }
+            self.visited += 1;
+            let directory = entry.attrs & FILE_ATTRIBUTE_DIRECTORY.0 != 0;
+            if entry.allocated < 0 || entry.logical < 0 || entry.id == [0; 16] {
+                return Err("invalid metadata");
+            }
+            if !entry.allowed(directory) {
+                return Ok(Step::Skip);
+            }
+            if directory {
+                if self.stack.len() >= scan::MAX_DEPTH {
+                    return Ok(Step::Limit);
+                }
+                if entry.id == s.lab.id
+                    || entry.id == s.root_id
+                    || self.stack.iter().any(|a| a.entry.id == entry.id)
+                {
+                    return Err("directory cycle");
+                }
+            }
+            s.check()?;
+            let parent = &self.stack.last().ok_or("missing parent")?.handle;
+            let h = native_open(Request::Metadata {
+                parent: Some(parent),
+                name,
+                directory,
+            })?;
+            same(&h, entry, s.volume, directory)?;
+            s.check()?;
+            if directory {
+                let listing = for_listing(&h)?;
+                self.stack.push(Frame::new(listing, entry));
+                return Ok(Step::Enter);
+            }
+            let stat = info!(h, FileStandardInfo, FILE_STANDARD_INFO);
+            let basic = info!(h, FileBasicInfo, FILE_BASIC_INFO);
+            if stat.Directory != 0
+                || stat.DeletePending != 0
+                || !entry.matches_file(basic.ChangeTime, stat.EndOfFile, stat.AllocationSize)
+                || basic.FileAttributes != entry.attrs
+            {
+                return Err("file changed");
+            }
+            // Hard links outside the watched tree cannot be monitored here.
+            if stat.NumberOfLinks != 1 {
+                return Ok(Step::Skip);
+            }
+            return Ok(Step::Bytes(stat.AllocationSize as u64));
+        }
+    }
+}
+
+/// A session cannot outlive its one-shot watch. No cached paths or open files.
+struct Session<'a> {
+    root: &'a Owned,
+    volume: u64,
+    root_id: [u8; 16],
+    lab: Entry,
+    folder: Owned,
+    watch: Watch,
+    started: Instant,
+    target: Option<&'a str>,
+    cache: Cache<3>,
+}
+impl<'a> Session<'a> {
+    fn start(root: &'a Owned, target: Option<&'a str>) -> Check<Self> {
+        let started = Instant::now();
+        let id = identify(root, true)?;
+        let volume = id.VolumeSerialNumber;
+        let lab = lookup(root, LAB, true)?;
+        let meta = open(Some(root), LAB, true)?;
+        verify(root, &meta, LAB, true, volume, lab)?;
+        let folder = for_listing(&meta)?;
+        let watch = Watch::start(&meta)?;
+        let s = Self {
+            root,
+            volume,
+            root_id: id.FileId.Identifier,
+            lab,
+            folder,
+            watch,
+            started,
+            target,
+            cache: Cache::default(),
+        };
+        s.boundary()?;
+        Ok(s)
+    }
+    fn check(&self) -> Check<()> {
+        if self.started.elapsed() >= Duration::from_secs(12) {
+            return Err("lab deadline");
+        }
+        self.watch.check()
+    }
+    fn boundary(&self) -> Check<()> {
+        self.check()?;
+        verify(self.root, &self.folder, LAB, true, self.volume, self.lab)?;
+        self.check()
+    }
+    fn publishable(&self) -> Check<()> {
+        if let Some(target) = self.target
+            && device()? != target
+        {
+            return Err("drive changed");
+        }
+        self.boundary()
+    }
+    fn read(&mut self, ready: impl FnMut(usize, Reading)) -> Check<([Reading; 3], bool)> {
+        self.publishable()?;
+        let start = self.started.elapsed();
+        if let Some(rows) = self.cache.get(start, true) {
+            self.publishable()?;
+            return Ok((rows, true));
+        }
+        let mut branches = [None, None, None];
+        let rows = scan::run(
+            || self.check(),
+            |i| {
+                if branches[i].is_none() {
+                    branches[i] = Some(Branch::start(&self.folder, i, self.volume)?);
+                }
+                let step = branches[i].as_mut().ok_or("branch")?.advance(self)?;
+                if matches!(step, Step::End | Step::Limit) {
+                    branches[i] = None;
+                    self.publishable()?;
+                }
+                Ok(step)
+            },
+            ready,
+        )?;
+        self.publishable()?;
+        self.cache.save(start, rows);
+        Ok((rows, false))
+    }
+}
+
+pub fn measure() -> Check<()> {
+    // SAFETY: applies to this diagnostic worker only, which exits after the run.
+    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN) }
+        .map_err(|_| "background priority")?;
+    let started = Instant::now();
+    let (target, root) = lab_root()?;
+    let mut session = Session::start(&root, Some(&target))?;
+    let (rows, _) = session.read(|i, r| {
+        let text = match r.size {
+            Size::Complete(n) => format!("{} ({n} B)", format_bytes(n, Language::Ru)),
+            Size::Partial(n) => format!("частично, учтено {n} Б, пропусков {}", r.skipped),
+            _ => String::from("лимит"),
+        };
+        println!("+{:?}  {}  {text}", started.elapsed(), NAMES[i]);
+    })?;
+    if rows.iter().all(|r| matches!(r.size, Size::Complete(_))) {
+        let now = Instant::now();
+        let (again, hit) = session.read(|_, _| {})?;
+        if !hit || rows != again {
+            return Err("cache mismatch");
+        }
+        println!(
+            "Повтор с проверкой корня без обхода потомков за {:?}",
+            now.elapsed()
+        );
+    }
+    session.publishable()?;
+    println!("Снимок завершён. Дальнейшие изменения не отслеживаются.");
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        fs::{self, OpenOptions},
+        io::Write,
+        os::windows::{fs::OpenOptionsExt, io::IntoRawHandle},
+        path::{Path, PathBuf},
+    };
+
+    // Test-only writer. Production code has no access to this module. Only
+    // remove files and empty directories this specific test created.
+    struct Fixture {
+        root: PathBuf,
+        files: Vec<PathBuf>,
+        dirs: Vec<PathBuf>,
+    }
+    impl Fixture {
+        fn create(label: &str) -> Self {
+            let root =
+                std::env::temp_dir().join(format!("FolderMeter-{label}-{}", std::process::id()));
+            fs::create_dir(&root).unwrap();
+            let mut f = Self {
+                root,
+                files: vec![],
+                dirs: vec![],
+            };
+            let lab = f.dir(&f.root.clone(), LAB);
+            for name in NAMES {
+                f.dir(&lab, name);
+            }
+            f
+        }
+        fn dir(&mut self, parent: &Path, name: &str) -> PathBuf {
+            let dir = parent.join(name);
+            fs::create_dir(&dir).unwrap();
+            self.dirs.push(dir.clone());
+            dir
+        }
+        fn write(&mut self, path: PathBuf, n: usize) -> u128 {
+            let mut file = fs::File::create_new(&path).unwrap();
+            self.files.push(path.clone());
+            file.write_all(&vec![23; n]).unwrap();
+            drop(file);
+            let h = Owned(HANDLE(
+                OpenOptions::new()
+                    .access_mode(FILE_READ_ATTRIBUTES.0)
+                    .open(path)
+                    .unwrap()
+                    .into_raw_handle(),
+            ));
+            let independent = || -> Check<u128> {
+                let stat = info!(h, FileStandardInfo, FILE_STANDARD_INFO);
+                u128::try_from(stat.AllocationSize).map_err(|_| "allocation")
+            };
+            independent().unwrap()
+        }
+        fn handle(&self) -> Owned {
+            let file = OpenOptions::new()
+                .access_mode((FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE).0)
+                .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE).0)
+                .custom_flags(
+                    (FILE_FLAG_BACKUP_SEMANTICS
+                        | FILE_FLAG_OPEN_REPARSE_POINT
+                        | FILE_FLAG_OPEN_NO_RECALL)
+                        .0,
+                )
+                .open(&self.root)
+                .unwrap();
+            Owned(HANDLE(file.into_raw_handle()))
+        }
+        fn branch(&self, i: usize) -> PathBuf {
+            self.root.join(LAB).join(NAMES[i])
+        }
+    }
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            for file in &self.files {
+                let _ = fs::remove_file(file);
+            }
+            for dir in self.dirs.iter().rev() {
+                let _ = fs::remove_dir(dir);
+            }
+            let _ = fs::remove_dir(&self.root);
+        }
+    }
+
+    #[test]
+    fn native_nested_allocation_fairness_and_warm_return() {
+        let mut f = Fixture::create("sizes");
+        let a = f.branch(0);
+        let b = f.branch(1);
+        let nested = f.dir(&a, "Вложенная-📁");
+        let mut big = f.write(nested.join("файл.bin"), 8192);
+        // Force multiple 16 KiB pages and a scheduler rotation.
+        for n in 0..300 {
+            big += f.write(a.join(format!("data-{n:03}.bin")), 4096);
+        }
+        let small = f.write(b.join("sample.bin"), 4096);
+        let root = f.handle();
+        let start = Instant::now();
+        let mut session = Session::start(&root, None).unwrap();
+        let mut order = vec![];
+        let (rows, cached) = session
+            .read(|i, _| order.push((i, start.elapsed())))
+            .unwrap();
+        assert!(!cached);
+        assert_eq!(
+            rows.map(|r| r.size),
+            [
+                Size::Complete(big),
+                Size::Complete(small),
+                Size::Complete(0)
+            ]
+        );
+        assert_eq!(rows[0].visited, 302);
+        assert_eq!(order.iter().map(|x| x.0).collect::<Vec<_>>(), [1, 2, 0]);
+        let now = Instant::now();
+        let (warm, hit) = session.read(|_, _| panic!("revisited a branch")).unwrap();
+        let latency = now.elapsed();
+        assert!(hit);
+        assert_eq!(warm, rows);
+        println!(
+            "LAB_TIMING files=302 first={:?} all={:?} warm={latency:?} allocated={big}",
+            order[0].1, order[2].1
+        );
+        drop(session);
+        // Cancellation of a still-pending watch must release its share.
+        fs::remove_dir(f.branch(2)).unwrap();
+    }
+
+    #[test]
+    fn native_change_revokes_even_without_root_rename() {
+        let mut f = Fixture::create("watch");
+        let sub = f.dir(&f.branch(0), "child");
+        let path = sub.join("mutable.bin");
+        f.write(path.clone(), 4096);
+        let root = f.handle();
+        let mut session = Session::start(&root, None).unwrap();
+        let _ = session.read(|_, _| {}).unwrap();
+        let mut file = OpenOptions::new().append(true).open(path).unwrap();
+        file.write_all(&[1; 8192]).unwrap();
+        drop(file);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while session.watch.check().is_ok() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(session.watch.check().is_err());
+        assert!(
+            session
+                .read(|_, _| panic!("published stale result"))
+                .is_err()
+        );
+    }
+    #[test]
+    fn native_extra_link_is_partial_and_never_cached() {
+        let mut f = Fixture::create("link");
+        let original = f.branch(0).join("file.bin");
+        let alias = f.branch(0).join("link.bin");
+        f.write(original.clone(), 4096);
+        fs::hard_link(original, &alias).unwrap();
+        f.files.push(alias);
+        let root = f.handle();
+        let mut session = Session::start(&root, None).unwrap();
+        for _ in 0..2 {
+            let (rows, hit) = session.read(|_, _| {}).unwrap();
+            assert!(!hit);
+            assert_eq!(rows[0].size, Size::Partial(0));
+            assert_eq!(rows[0].skipped, 2);
+        }
+    }
+}

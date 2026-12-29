@@ -37,44 +37,61 @@ pub fn allowed_object(attrs: u32, tag: u32, id: [u8; 16], directory: bool) -> bo
 #[derive(Debug, PartialEq, Eq)]
 pub struct InvalidRecord;
 
+/// Decode exactly one record, leaving the following records for the next turn.
+/// No string conversion or heap allocation. The destination holds one NTFS name.
+pub fn next<'a>(
+    page: &mut &[u8],
+    name: &'a mut [u16; 255],
+) -> Result<(Entry, &'a [u16]), InvalidRecord> {
+    let header = page.get(..NAME).ok_or(InvalidRecord)?;
+    let word = |i: usize| u32::from_le_bytes(header[i..i + 4].try_into().unwrap());
+    let large = |i: usize| i64::from_le_bytes(header[i..i + 8].try_into().unwrap());
+    let next = word(0) as usize;
+    let len = word(ATTR + 4) as usize;
+    if len == 0 || len > 510 || !len.is_multiple_of(2) {
+        return Err(InvalidRecord);
+    }
+    let bytes = page.get(NAME..NAME + len).ok_or(InvalidRecord)?;
+    let name = &mut name[..len / 2];
+    for (out, &pair) in name.iter_mut().zip(bytes.as_chunks::<2>().0) {
+        *out = u16::from_le_bytes(pair);
+    }
+    let entry = Entry {
+        id: header[ID..NAME].try_into().unwrap(),
+        attrs: word(ATTR),
+        tag: word(TAG),
+        change: large(CHANGE),
+        logical: large(EOF),
+        allocated: large(ALLOC),
+    };
+    if next == 0 {
+        *page = &[];
+    } else {
+        if !next.is_multiple_of(8) || next < NAME + len || next > page.len() - NAME {
+            return Err(InvalidRecord);
+        }
+        *page = &page[next..];
+    }
+    Ok((entry, name))
+}
+
+pub fn component(name: &[u16]) -> bool {
+    (1..=255).contains(&name.len())
+        && !matches!(name, [46] | [46, 46])
+        && !name.iter().any(|c| matches!(c, 0 | 47 | 58 | 92))
+}
+
 pub fn find(mut page: &[u8], name: &[u16]) -> Result<Option<Entry>, InvalidRecord> {
     let mut matched = None;
+    let mut buffer = [0; 255];
     loop {
-        let header = page.get(..NAME).ok_or(InvalidRecord)?;
-        let word = |i: usize| u32::from_le_bytes(header[i..i + 4].try_into().unwrap());
-        let large = |i: usize| i64::from_le_bytes(header[i..i + 8].try_into().unwrap());
-        let next = word(0) as usize;
-        let len = word(ATTR + 4) as usize;
-        if len == 0 || len > 510 || !len.is_multiple_of(2) {
+        let (entry, actual) = next(&mut page, &mut buffer)?;
+        if actual == name && matched.replace(entry).is_some() {
             return Err(InvalidRecord);
         }
-        let filename = page.get(NAME..NAME + len).ok_or(InvalidRecord)?;
-        if filename
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|p| u16::from_le_bytes([p[0], p[1]]))
-            .eq(name.iter().copied())
-        {
-            if matched.is_some() {
-                return Err(InvalidRecord);
-            }
-            matched = Some(Entry {
-                id: header[ID..NAME].try_into().unwrap(),
-                attrs: word(ATTR),
-                tag: word(TAG),
-                change: large(CHANGE),
-                logical: large(EOF),
-                allocated: large(ALLOC),
-            });
-        }
-        if next == 0 {
+        if page.is_empty() {
             return Ok(matched);
         }
-        if !next.is_multiple_of(8) || next < NAME + len {
-            return Err(InvalidRecord);
-        }
-        page = page.get(next..).ok_or(InvalidRecord)?;
     }
 }
 

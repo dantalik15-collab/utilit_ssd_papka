@@ -23,6 +23,7 @@ fn open(parent: Option<&Owned>, name: &str, directory: bool) -> Check<Owned> {
     if parent.is_some() && !matches!((name, directory), (LAB, true) | (SAMPLE, false)) {
         return Err("unexpected component");
     }
+    let name = &name.encode_utf16().collect::<Vec<_>>();
     native_open(Request::Metadata {
         parent,
         name,
@@ -33,26 +34,39 @@ fn open(parent: Option<&Owned>, name: &str, directory: bool) -> Check<Owned> {
 enum Request<'a> {
     Metadata {
         parent: Option<&'a Owned>,
-        name: &'a str,
+        name: &'a [u16],
         directory: bool,
     },
     Listing(&'a Owned),
+    Watch(&'a Owned),
 }
 
 fn native_open(request: Request<'_>) -> Check<Owned> {
+    let asynchronous = matches!(request, Request::Watch(_));
     let base = FILE_READ_ATTRIBUTES | SYNCHRONIZE;
     let (parent, name, directory, access) = match request {
         Request::Metadata {
             parent,
             name,
             directory,
-        } => (parent, name, directory, base),
+        } => {
+            if parent.is_some() && !records::component(name) {
+                return Err("invalid child name");
+            }
+            (parent, name, directory, base)
+        }
         // An empty relative name reopens the object of the live directory
         // handle. Never pass a caller-controlled child name with LIST_DIRECTORY.
-        Request::Listing(dir) => (Some(dir), "", true, base | FILE_LIST_DIRECTORY),
+        Request::Listing(dir) | Request::Watch(dir) => {
+            (Some(dir), &[][..], true, base | FILE_LIST_DIRECTORY)
+        }
     };
-    let mut chars: Vec<_> = name.encode_utf16().chain([0]).collect();
-    let len = u16::try_from((chars.len() - 1) * 2).map_err(|_| "length")?;
+    let mut chars = [0u16; 256];
+    chars
+        .get_mut(..name.len())
+        .ok_or("length")?
+        .copy_from_slice(name);
+    let len = (name.len() * 2) as u16;
     let string = UNICODE_STRING {
         Length: len,
         MaximumLength: len,
@@ -75,10 +89,10 @@ fn native_open(request: Request<'_>) -> Check<Owned> {
     } else {
         nt::FILE_NON_DIRECTORY_FILE
     };
-    let flags = kind
-        | nt::FILE_OPEN_NO_RECALL
-        | nt::FILE_OPEN_REPARSE_POINT
-        | nt::FILE_SYNCHRONOUS_IO_NONALERT;
+    let mut flags = kind | nt::FILE_OPEN_NO_RECALL | nt::FILE_OPEN_REPARSE_POINT;
+    if !asynchronous {
+        flags |= nt::FILE_SYNCHRONOUS_IO_NONALERT;
+    }
     // SAFETY: all descriptors, name and parent live until synchronous return.
     // No retry with weaker options if the combination is not supported.
     let code = unsafe {
@@ -96,10 +110,12 @@ fn native_open(request: Request<'_>) -> Check<Owned> {
             0,
         )
     };
-    eprintln!(
-        "dir={directory} access={:#x} flags={:#x} NTSTATUS={:#010x}",
-        access.0, flags.0, code.0
-    );
+    if code.0 != 0 {
+        eprintln!(
+            "dir={directory} access={:#x} flags={:#x} NTSTATUS={:#010x}",
+            access.0, flags.0, code.0
+        );
+    }
     if code.0 < 0 || handle.is_invalid() {
         return Err("NtCreateFile");
     }
@@ -123,6 +139,11 @@ macro_rules! info {
         data
     }};
 }
+#[path = "ntfs/tree.rs"]
+pub mod tree;
+#[path = "ntfs/watch.rs"]
+mod watch;
+
 fn identify(h: &Owned, dir: bool) -> Check<FILE_ID_INFO> {
     let attrs = info!(h, FileAttributeTagInfo, FILE_ATTRIBUTE_TAG_INFO);
     let id = info!(h, FileIdInfo, FILE_ID_INFO);
@@ -140,12 +161,19 @@ fn identify(h: &Owned, dir: bool) -> Check<FILE_ID_INFO> {
 /// A live, verified directory object cannot turn into a regular file. Do not
 /// resolve its name again when requesting the overlapping listing right.
 fn for_listing(meta: &Owned) -> Check<Owned> {
+    reopen(meta, false)
+}
+fn reopen(meta: &Owned, watch: bool) -> Check<Owned> {
     let before = identify(meta, true)?;
     let stat = info!(meta, FileStandardInfo, FILE_STANDARD_INFO);
     if stat.Directory == 0 || stat.DeletePending != 0 {
         return Err("not a live directory");
     }
-    let h = native_open(Request::Listing(meta))?;
+    let h = native_open(if watch {
+        Request::Watch(meta)
+    } else {
+        Request::Listing(meta)
+    })?;
     if identify(&h, true)? != before || identify(meta, true)? != before {
         return Err("directory identity changed");
     }
@@ -200,7 +228,7 @@ fn verify(
     Ok(())
 }
 
-pub fn sample() -> Check<u64> {
+fn lab_root() -> Check<(String, Owned)> {
     let target = device()?;
     let root = open(None, &format!("{target}\\"), true)?;
     let mut fs = [0u16; 32];
@@ -211,6 +239,10 @@ pub fn sample() -> Check<u64> {
         return Err("NTFS required");
     }
     let listing = for_listing(&root)?;
+    Ok((target, listing))
+}
+pub fn sample() -> Check<u64> {
+    let (target, listing) = lab_root()?;
     let bytes = measure_lab(&listing)?;
     if device()? != target {
         return Err("drive changed");

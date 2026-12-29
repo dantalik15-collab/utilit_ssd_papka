@@ -1,0 +1,127 @@
+use folder_meter::{
+    Size,
+    records::component,
+    scan::{self, Cache, Reading, Step::*},
+};
+use std::{cell::Cell, time::Duration};
+#[test]
+fn no_path_traversal_or_streams() {
+    for s in ["", ".", "..", "a/b", "a\\b", "a:b", "a\0b"] {
+        assert!(!component(&s.encode_utf16().collect::<Vec<_>>()));
+    }
+    assert!(component(&[0xd800, 0x444])); // preserve raw UTF-16 for native calls
+    assert!(!component(&[97; 256]));
+}
+#[test]
+fn large_first_branch_does_not_hold_up_siblings() {
+    let mut left = [4000, 1, 0];
+    let mut order = Vec::new();
+    let rows = scan::run::<3, ()>(
+        || Ok(()),
+        |i| {
+            if left[i] == 0 {
+                return Ok(End);
+            }
+            left[i] -= 1;
+            Ok(Bytes(4096))
+        },
+        |i, _| order.push(i),
+    )
+    .unwrap();
+    assert_eq!(order, [1, 2, 0]);
+    assert_eq!(rows[0].size, Size::Complete(4000 * 4096));
+    assert_eq!(rows[2].size, Size::Complete(0));
+}
+#[test]
+fn skip_is_partial_limit_is_not_zero() {
+    let mut steps = [Enter, Bytes(0), Skip, Bytes(50), End].into_iter();
+    let rows = scan::run::<2, ()>(
+        || Ok(()),
+        |i| Ok(if i == 1 { Limit } else { steps.next().unwrap() }),
+        |_, _| {},
+    )
+    .unwrap();
+    assert_eq!(
+        rows[0],
+        Reading {
+            size: Size::Partial(50),
+            visited: 4,
+            skipped: 1
+        }
+    );
+    assert_eq!(rows[1].size, Size::Limited);
+}
+#[test]
+fn cancelled_before_publication() {
+    let ok = Cell::new(true);
+    let error = scan::run::<1, _>(
+        || ok.get().then_some(()).ok_or("cancelled"),
+        |_| {
+            ok.set(false);
+            Ok(End)
+        },
+        |_, _| panic!(),
+    );
+    assert_eq!(error, Err("cancelled"));
+}
+#[test]
+fn enumeration_error_cannot_complete() {
+    let mut n = 0;
+    let result = scan::run::<1, _>(
+        || Ok(()),
+        |_| {
+            n += 1;
+            if n == 1 { Ok(Bytes(32)) } else { Err("I/O") }
+        },
+        |_, _| panic!(),
+    );
+    assert_eq!(result, Err("I/O"));
+}
+#[test]
+fn exact_limit_and_one_more() {
+    for count in [scan::MAX_ENTRIES, scan::MAX_ENTRIES + 1] {
+        let mut left = count;
+        let rows = scan::run::<1, ()>(
+            || Ok(()),
+            |_| {
+                if left == 0 {
+                    return Ok(End);
+                }
+                left -= 1;
+                Ok(Bytes(u64::MAX))
+            },
+            |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(
+            rows[0].size,
+            if count > scan::MAX_ENTRIES {
+                Size::Limited
+            } else {
+                Size::Complete(u128::from(count) * u128::from(u64::MAX))
+            }
+        );
+    }
+}
+#[test]
+fn cache_is_bounded_by_original_start_and_revocation_is_final() {
+    let mut c = Cache::default();
+    let valid = [Reading {
+        size: Size::Complete(123),
+        ..Reading::default()
+    }];
+    c.save(Duration::ZERO, valid);
+    assert_eq!(c.get(Duration::from_secs(59), true), Some(valid));
+    assert!(c.get(Duration::from_secs(60), true).is_none());
+    c.save(Duration::ZERO, valid);
+    assert!(c.get(Duration::ZERO, false).is_none());
+    assert!(c.get(Duration::ZERO, true).is_none());
+    c.save(
+        Duration::ZERO,
+        [Reading {
+            size: Size::Partial(123),
+            ..Reading::default()
+        }],
+    );
+    assert!(c.get(Duration::ZERO, true).is_none());
+}

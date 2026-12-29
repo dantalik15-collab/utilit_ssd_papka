@@ -38,6 +38,9 @@ pub fn ordinary_user() -> Check<()> {
 /// Nothing but disposable read-only lab work runs on the worker. On timeout
 /// return to main and exit this process without waiting on the provider.
 pub fn bounded<T: Send + 'static>(work: fn() -> Check<T>) -> Check<T> {
+    with_timeout(work, 3)
+}
+pub fn with_timeout<T: Send + 'static>(work: fn() -> Check<T>, seconds: u64) -> Check<T> {
     ordinary_user()?;
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     std::thread::Builder::new()
@@ -45,6 +48,6 @@ pub fn bounded<T: Send + 'static>(work: fn() -> Check<T>) -> Check<T> {
             let _ = tx.send(work());
         })
         .map_err(|_| "worker")?;
-    rx.recv_timeout(std::time::Duration::from_secs(3))
+    rx.recv_timeout(std::time::Duration::from_secs(seconds))
         .map_err(|_| "timeout or worker failure")?
 }
