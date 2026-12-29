@@ -6,7 +6,7 @@ use crate::{
 };
 use folder_meter::{
     binding::{Bounds, MAX_AGE},
-    overlay::{Frame, renew},
+    overlay::{Frame, refresh_after, renew},
 };
 use std::{
     sync::{
@@ -253,34 +253,74 @@ fn pump() -> Check<()> {
     Err("message backlog")
 }
 
+#[derive(Default)]
+struct Timing {
+    first_show: Option<Duration>,
+    confirmed: usize,
+    slowest: Duration,
+}
 pub fn run(light: bool) -> Check<()> {
+    let mut timing = Timing::default();
+    let result = trial(light, &mut timing);
+    // Do not block on console output until after the layer has been destroyed.
+    if let Some(first) = timing.first_show {
+        println!(
+            "LAB_OVERLAY first_show_us={} confirmations={} slowest_confirmation_us={}",
+            first.as_micros(),
+            timing.confirmed,
+            timing.slowest.as_micros()
+        );
+    } else {
+        println!("LAB_OVERLAY no_show");
+    }
+    result
+}
+fn trial(light: bool, timing: &mut Timing) -> Check<()> {
     common::ordinary_user()?;
     unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) }
         .map_err(|_| "DPI")?;
     normal_contrast()?;
     let clock = Instant::now();
-    let frame = common::bounded(|| explorer::capture(true))?;
-    let _system = Events::watch(frame.pid, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND)?;
-    let _objects = Events::watch(frame.pid, EVENT_OBJECT_CREATE, EVENT_OBJECT_CONTENTSCROLLED)?;
-    let window = Layer::new()?;
-    let strip = layer::prepare(window.0, &frame, light)?;
     let (request, work) = mpsc::sync_channel::<()>(1);
     let (answer, result) = mpsc::sync_channel(1);
     std::thread::Builder::new()
         .spawn(move || {
+            let mut reader = match explorer::Reader::new() {
+                Ok(reader) => reader,
+                Err(reason) => {
+                    let _ = answer.send(Err(reason));
+                    return;
+                }
+            };
             while work.recv().is_ok() {
-                if answer.send(explorer::capture(true)).is_err() {
+                if answer.send(reader.capture(true)).is_err() {
                     break;
                 }
             }
         })
         .map_err(|_| "capture worker")?;
+
+    request.try_send(()).map_err(|_| "initial request")?;
+    let frame = result
+        .recv_timeout(Duration::from_secs(3))
+        .map_err(|_| "initial capture timeout or failure")??;
+    if clock.elapsed() >= MAX_AGE {
+        return Err("initial capture expired");
+    }
+    let _system = Events::watch(frame.pid, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND)?;
+    let _objects = Events::watch(frame.pid, EVENT_OBJECT_CREATE, EVENT_OBJECT_CONTENTSCROLLED)?;
+    let window = Layer::new()?;
+    let strip = layer::prepare(window.0, &frame, light)?;
+    let mut interval = Duration::ZERO;
     let mut last = Duration::ZERO;
     let mut pending = None;
     let mut visible = false;
     loop {
         pump()?;
         let now = clock.elapsed();
+        if now - last >= MAX_AGE {
+            return Err("geometry expired");
+        }
         if now >= Duration::from_secs(6) {
             return if visible {
                 Ok(())
@@ -288,10 +328,7 @@ pub fn run(light: bool) -> Check<()> {
                 Err("trial expired")
             };
         }
-        if now - last >= MAX_AGE {
-            return Err("geometry expired");
-        }
-        if pending.is_none() && (!visible || now - last >= Duration::from_millis(330)) {
+        if pending.is_none() && (!visible || now - last >= interval) {
             request.try_send(()).map_err(|_| "request")?;
             pending = Some(now);
         }
@@ -299,13 +336,17 @@ pub fn run(light: bool) -> Check<()> {
             Ok(reply) => {
                 let start = pending.take().ok_or("unexpected reply")?;
                 renew(&frame, &reply?, last, start, clock.elapsed())?;
+                let elapsed = clock.elapsed() - start;
+                timing.confirmed += 1;
+                timing.slowest = timing.slowest.max(elapsed);
+                interval = refresh_after(elapsed);
                 last = start;
                 normal_contrast()?;
             }
             Err(mpsc::TryRecvError::Disconnected) => return Err("capture worker stopped"),
             Err(mpsc::TryRecvError::Empty) => {}
         }
-        if bounds(window.0)? != strip {
+        if bounds(window.0)? != strip || unsafe { GetDpiForWindow(window.0) } != frame.dpi {
             return Err("popup moved");
         }
         unobstructed(&frame, window.0)?;
@@ -327,6 +368,7 @@ pub fn run(light: bool) -> Check<()> {
                 )
             }
             .map_err(|_| "show layer")?;
+            timing.first_show = Some(clock.elapsed());
             visible = true;
         }
         let wait = MAX_AGE
@@ -386,6 +428,9 @@ mod tests {
             assert_eq!(layer::prepare(h, &f, false).unwrap(), area);
             assert_eq!(bounds(h).unwrap(), area);
             assert!(!IsWindowVisible(h).as_bool());
+            PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0)).unwrap();
+            assert!(pump().is_err());
+            assert!(STALE.load(Ordering::Relaxed));
             drop(layer);
             assert!(!IsWindow(Some(h)).as_bool());
         }

@@ -89,3 +89,13 @@ pub fn renew(
     }
     Ok(())
 }
+
+/// Measured request-to-delivery time includes the message-loop wakeup.
+/// Preserve room for another response and scheduling jitter. Never use
+/// this estimate to extend the hard expiry or queue overlapping work.
+pub fn refresh_after(cost: Duration) -> Duration {
+    MAX_AGE
+        .saturating_sub(cost)
+        .saturating_sub(Duration::from_millis(65))
+        .clamp(Duration::from_millis(250), Duration::from_millis(410))
+}

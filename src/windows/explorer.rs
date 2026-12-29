@@ -178,146 +178,205 @@ fn bounds(item: &IUIAutomationElement, pid: u32) -> Check<Bounds> {
         })
     }
 }
-fn snapshot(api: &IUIAutomation2, view: isize, pid: u32) -> Check<Layout> {
-    // SAFETY: scoped to the visible Shell view; no desktop search, live
-    // element references, input actions or calls to file handlers.
-    unsafe {
-        let root = api
-            .ElementFromHandle(HWND(view as *mut _))
-            .map_err(|_| "UIA view")?;
-        let collect =
-            |kind: UIA_CONTROLTYPE_ID, children: bool| -> Check<Vec<IUIAutomationElement>> {
-                let filter = api
-                    .CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(kind.0))
-                    .map_err(|_| "filter")?;
-                let cache = api.CreateCacheRequest().map_err(|_| "UIA cache")?;
-                for property in [
-                    UIA_NamePropertyId,
-                    UIA_ProcessIdPropertyId,
-                    UIA_BoundingRectanglePropertyId,
-                    UIA_IsOffscreenPropertyId,
-                    UIA_AutomationIdPropertyId,
-                ] {
-                    cache.AddProperty(property).map_err(|_| "cache property")?;
-                }
+// A query owns just the filter and property list, never a UI element,
+// rectangle or identity. FindAllBuildCache still produces fresh values.
+struct Query {
+    filter: IUIAutomationCondition,
+    cache: IUIAutomationCacheRequest,
+}
+impl Query {
+    fn new(api: &IUIAutomation2, kind: UIA_CONTROLTYPE_ID, children: bool) -> Check<Self> {
+        // SAFETY: configured on the same MTA worker that executes the query.
+        unsafe {
+            let filter = api
+                .CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(kind.0))
+                .map_err(|_| "filter")?;
+            let cache = api.CreateCacheRequest().map_err(|_| "UIA cache")?;
+            for property in [
+                UIA_NamePropertyId,
+                UIA_ProcessIdPropertyId,
+                UIA_BoundingRectanglePropertyId,
+                UIA_IsOffscreenPropertyId,
+                UIA_AutomationIdPropertyId,
+            ] {
+                cache.AddProperty(property).map_err(|_| "cache property")?;
+            }
+            cache
+                .SetAutomationElementMode(AutomationElementMode_None)
+                .map_err(|_| "cache-only mode")?;
+            if children {
                 cache
-                    .SetAutomationElementMode(AutomationElementMode_None)
-                    .map_err(|_| "cache-only mode")?;
-                if children {
-                    cache
-                        .SetTreeScope(TreeScope(TreeScope_Element.0 | TreeScope_Children.0))
-                        .map_err(|_| "cache scope")?;
-                }
-                let items = root
-                    .FindAllBuildCache(TreeScope_Descendants, &filter, &cache)
-                    .map_err(|_| "UIA query")?;
-                let n = items.Length().map_err(|_| "count")?;
-                if !(1..=32).contains(&n) {
-                    return Err("element budget");
-                }
-                (0..n)
-                    .map(|i| items.GetElement(i).map_err(|_| "cached element"))
-                    .collect()
-            };
-        let mut headers = Vec::new();
-        for item in collect(UIA_HeaderItemControlTypeId, false)? {
-            headers.push(Header {
-                rect: bounds(&item, pid)?,
-                size_label: matches!(name(&item)?.as_str(), "Size" | "Размер"),
-            });
+                    .SetTreeScope(TreeScope(TreeScope_Element.0 | TreeScope_Children.0))
+                    .map_err(|_| "cache scope")?;
+            }
+            Ok(Self { filter, cache })
         }
-        let mut rows = Vec::new();
-        for row in collect(UIA_ListItemControlTypeId, true)? {
-            let mut sizes = Vec::new();
-            let children = row.GetCachedChildren().map_err(|_| "no cell data")?;
-            let n = children.Length().map_err(|_| "child count")?;
+    }
+    fn collect(&self, root: &IUIAutomationElement) -> Check<Vec<IUIAutomationElement>> {
+        // SAFETY: the source and result remain local to the MTA.
+        unsafe {
+            let items = root
+                .FindAllBuildCache(TreeScope_Descendants, &self.filter, &self.cache)
+                .map_err(|_| "UIA query")?;
+            let n = items.Length().map_err(|_| "count")?;
             if !(1..=32).contains(&n) {
-                return Err("cell budget");
+                return Err("element budget");
             }
-            for i in 0..n {
-                let item = children.GetElement(i).map_err(|_| "cached cell")?;
-                let key = item.CachedAutomationId().map_err(|_| "cell identity")?;
-                if key.iter().copied().eq("System.Size".encode_utf16()) {
-                    sizes.push((bounds(&item, pid)?, name(&item)?.is_empty()));
+            (0..n)
+                .map(|i| items.GetElement(i).map_err(|_| "cached element"))
+                .collect()
+        }
+    }
+}
+
+pub struct Reader {
+    headers: Query,
+    rows: Query,
+    api: IUIAutomation2,
+    shell: shell::Worker,
+    device: Option<String>,
+    // Struct fields drop in declaration order. Release all COM objects first.
+    _guard: Apartment,
+}
+impl Reader {
+    pub fn new() -> Check<Self> {
+        // SAFETY: separate MTA thread. COM interfaces drop before the guard.
+        unsafe {
+            if SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
+                .0
+                .is_null()
+            {
+                return Err("DPI");
+            }
+            CoInitializeEx(None, COINIT_MULTITHREADED)
+                .ok()
+                .map_err(|_| "COM")?;
+        }
+        let _guard = Apartment;
+        let api: IUIAutomation2 =
+            unsafe { CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER) }
+                .map_err(|_| "UIAutomation")?;
+        unsafe {
+            api.SetConnectionTimeout(500)
+                .map_err(|_| "connection timeout")?;
+            api.SetTransactionTimeout(500)
+                .map_err(|_| "transaction timeout")?;
+        }
+
+        Ok(Self {
+            headers: Query::new(&api, UIA_HeaderItemControlTypeId, false)?,
+            rows: Query::new(&api, UIA_ListItemControlTypeId, true)?,
+            api,
+            shell: shell::Worker::new()?,
+            device: None,
+            _guard,
+        })
+    }
+    fn snapshot(&self, view: isize, pid: u32) -> Check<Layout> {
+        // SAFETY: scoped to the visible Shell view; no desktop search, live
+        // element references, input actions or calls to file handlers.
+        unsafe {
+            let root = self
+                .api
+                .ElementFromHandle(HWND(view as *mut _))
+                .map_err(|_| "UIA view")?;
+            let mut headers = Vec::new();
+            for item in self.headers.collect(&root)? {
+                headers.push(Header {
+                    rect: bounds(&item, pid)?,
+                    size_label: matches!(name(&item)?.as_str(), "Size" | "Размер"),
+                });
+            }
+            let mut rows = Vec::new();
+            for row in self.rows.collect(&root)? {
+                let mut sizes = Vec::new();
+                let children = row.GetCachedChildren().map_err(|_| "no cell data")?;
+                let n = children.Length().map_err(|_| "child count")?;
+                if !(1..=32).contains(&n) {
+                    return Err("cell budget");
                 }
+                for i in 0..n {
+                    let item = children.GetElement(i).map_err(|_| "cached cell")?;
+                    let key = item.CachedAutomationId().map_err(|_| "cell identity")?;
+                    if key.iter().copied().eq("System.Size".encode_utf16()) {
+                        sizes.push((bounds(&item, pid)?, name(&item)?.is_empty()));
+                    }
+                }
+                rows.push(Row {
+                    name: name(&row)?,
+                    rect: bounds(&row, pid)?,
+                    sizes,
+                });
             }
-            rows.push(Row {
-                name: name(&row)?,
-                rect: bounds(&row, pid)?,
-                sizes,
-            });
+            Ok(Layout { headers, rows })
         }
-        Ok(Layout { headers, rows })
     }
-}
-pub fn measure() -> Check<[Bounds; 3]> {
-    Ok(capture(false)?.cells)
-}
-pub fn capture(overlay: bool) -> Check<folder_meter::overlay::Frame> {
-    // SAFETY: separate MTA thread. COM interfaces drop before the guard.
-    unsafe {
-        if SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
-            .0
-            .is_null()
-        {
-            return Err("DPI");
+
+    pub fn capture(&mut self, overlay: bool) -> Check<folder_meter::overlay::Frame> {
+        let (initial, _process) = foreground()?;
+        let target = volume::device()?;
+        if self.device.as_ref().is_some_and(|id| id != &target) {
+            return Err("drive changed between captures");
         }
-        CoInitializeEx(None, COINIT_MULTITHREADED)
-            .ok()
-            .map_err(|_| "COM")?;
-    }
-    let _guard = Apartment;
-    let (initial, _process) = foreground()?;
-    let target = volume::device()?;
-    let api: IUIAutomation2 =
-        unsafe { CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER) }
-            .map_err(|_| "UIAutomation")?;
-    unsafe {
-        api.SetConnectionTimeout(500)
-            .map_err(|_| "connection timeout")?;
-        api.SetTransactionTimeout(500)
-            .map_err(|_| "transaction timeout")?;
-    }
-    let started = Instant::now();
-    let check = || -> Check<()> {
-        if started.elapsed() >= binding::MAX_AGE || foreground()?.0 != initial {
-            return Err("foreground changed or geometry expired");
+        let started = Instant::now();
+        let check = || -> Check<()> {
+            if started.elapsed() >= binding::MAX_AGE || foreground()?.0 != initial {
+                return Err("foreground changed or geometry expired");
+            }
+            Ok(())
+        };
+        let first = self
+            .shell
+            .sample(initial.window.0 as isize, initial.pid, overlay)?;
+        check()?;
+        let a = self.snapshot(first.view, initial.pid)?;
+        binding::bind(&first, &a)?;
+        check()?;
+        let b = self.snapshot(first.view, initial.pid)?;
+        check()?;
+        let last = self
+            .shell
+            .sample(initial.window.0 as isize, initial.pid, overlay)?;
+        if volume::device()? != target {
+            return Err("drive changed");
         }
-        Ok(())
-    };
-    let first = shell::sample(initial.window.0 as isize, initial.pid, overlay)?;
-    check()?;
-    let a = snapshot(&api, first.view, initial.pid)?;
-    binding::bind(&first, &a)?;
-    check()?;
-    let b = snapshot(&api, first.view, initial.pid)?;
-    check()?;
-    let last = shell::sample(initial.window.0 as isize, initial.pid, overlay)?;
-    if volume::device()? != target {
-        return Err("drive changed");
-    }
-    check()?;
-    let cells = binding::confirm(&first, &last, &a, &b, started.elapsed())?;
-    let RECT {
-        left,
-        top,
-        right,
-        bottom,
-    } = initial.rect;
-    Ok(folder_meter::overlay::Frame {
-        window: initial.window.0 as isize,
-        pid: initial.pid,
-        born: (u64::from(initial.born.dwHighDateTime) << 32)
-            | u64::from(initial.born.dwLowDateTime),
-        rect: Bounds {
+        check()?;
+        self.device = Some(target);
+        let cells = binding::confirm(&first, &last, &a, &b, started.elapsed())?;
+        let RECT {
             left,
             top,
             right,
             bottom,
-        },
-        view: first.view,
-        viewport: first.bounds,
-        dpi: unsafe { GetDpiForWindow(initial.window) },
-        cells,
-    })
+        } = initial.rect;
+        Ok(folder_meter::overlay::Frame {
+            window: initial.window.0 as isize,
+            pid: initial.pid,
+            born: (u64::from(initial.born.dwHighDateTime) << 32)
+                | u64::from(initial.born.dwLowDateTime),
+            rect: Bounds {
+                left,
+                top,
+                right,
+                bottom,
+            },
+            view: first.view,
+            viewport: first.bounds,
+            dpi: unsafe { GetDpiForWindow(initial.window) },
+            cells,
+        })
+    }
+}
+pub fn measure() -> Check<[Bounds; 3]> {
+    Ok(Reader::new()?.capture(false)?.cells)
+}
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn native_ui_automation_queries_initialize_and_release() {
+        // No Explorer window, search or user interaction.
+        for _ in 0..2 {
+            let _reader = super::Reader::new().unwrap();
+        }
+    }
 }

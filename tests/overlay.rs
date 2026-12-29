@@ -112,3 +112,24 @@ fn reject_new_process_tab_dpi_or_row_order() {
         );
     }
 }
+
+#[test]
+fn refresh_adapts_to_delay_without_extending_expiry() {
+    use folder_meter::overlay::refresh_after;
+    let ms = Duration::from_millis;
+    let f = frame();
+    for delay in [0, 25, 100, 160, 490, 510, 600] {
+        let interval = refresh_after(ms(delay));
+        assert!((ms(250)..=ms(410)).contains(&interval));
+        // Worst case 25ms before sending and another 25ms to see the reply.
+        let sent = interval + ms(25);
+        let received = sent + ms(delay + 25);
+        assert_eq!(
+            renew(&f, &f, Duration::ZERO, sent, received).is_ok(),
+            delay <= 160
+        );
+    }
+    assert!(refresh_after(ms(25)) > ms(330));
+    assert!(refresh_after(ms(160)) < ms(330));
+    assert_eq!(refresh_after(Duration::MAX), ms(250));
+}

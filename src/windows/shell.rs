@@ -176,27 +176,52 @@ fn read(top: HWND, pid: u32, overlay: bool) -> Check<Shell> {
         })
     }
 }
-pub fn sample(hwnd: isize, pid: u32, overlay: bool) -> Check<Shell> {
-    // Short-lived STA confined to a single request. MTA caller has an outer timeout.
-    std::thread::Builder::new()
-        .spawn(move || {
-            // SAFETY: fresh worker, balanced COM initialization. No long-lived STA objects.
-            unsafe {
-                if SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
-                    .0
-                    .is_null()
-                {
-                    return Err("STA DPI");
+// One OS thread per trial. Never keep an STA or its interfaces alive
+// across a blocking channel wait. The MTA sends only one request at a time.
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+pub struct Worker {
+    request: SyncSender<(isize, u32, bool)>,
+    response: Receiver<Check<Shell>>,
+}
+impl Worker {
+    pub fn new() -> Check<Self> {
+        let (request, work) = sync_channel::<(isize, u32, bool)>(1);
+        let (reply, response) = sync_channel(1);
+        std::thread::Builder::new()
+            .spawn(move || {
+                while let Ok((hwnd, pid, overlay)) = work.recv() {
+                    if reply.send(sample(hwnd, pid, overlay)).is_err() {
+                        break;
+                    }
                 }
-                CoInitializeEx(None, COINIT_APARTMENTTHREADED)
-                    .ok()
-                    .map_err(|_| "STA initialization")?;
-                let result = read(HWND(hwnd as *mut _), pid, overlay);
-                CoUninitialize();
-                result
-            }
-        })
-        .map_err(|_| "STA worker")?
-        .join()
-        .map_err(|_| "STA failed")?
+            })
+            .map_err(|_| "STA worker")?;
+        Ok(Self { request, response })
+    }
+    pub fn sample(&self, hwnd: isize, pid: u32, overlay: bool) -> Check<Shell> {
+        self.request
+            .try_send((hwnd, pid, overlay))
+            .map_err(|_| "STA unavailable")?;
+        self.response
+            .recv_timeout(folder_meter::binding::MAX_AGE)
+            .map_err(|_| "STA timeout or failure")?
+    }
+}
+
+fn sample(hwnd: isize, pid: u32, overlay: bool) -> Check<Shell> {
+    // SAFETY: dedicated worker, balanced per-request initialization.
+    unsafe {
+        if SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
+            .0
+            .is_null()
+        {
+            return Err("STA DPI");
+        }
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED)
+            .ok()
+            .map_err(|_| "STA initialization")?;
+        let result = read(HWND(hwnd as *mut _), pid, overlay);
+        CoUninitialize();
+        result
+    }
 }
