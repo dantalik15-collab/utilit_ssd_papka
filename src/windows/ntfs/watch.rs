@@ -64,10 +64,33 @@ impl Watch {
 
     pub fn check(&self) -> Check<()> {
         // SAFETY: this object retains exclusive ownership of the event handle.
-        if unsafe { WaitForSingleObject(self.event.0, 0) } == WAIT_TIMEOUT {
-            Ok(())
-        } else {
-            Err("tree changed or watch lost")
+        match unsafe { WaitForSingleObject(self.event.0, 0) } {
+            WAIT_TIMEOUT => Ok(()),
+            WAIT_OBJECT_0 => {
+                let mut bytes = 0;
+                // SAFETY: this one-shot event has signalled completion. No
+                // other request is issued on this OVERLAPPED or event.
+                unsafe {
+                    GetOverlappedResult(
+                        self.directory.0,
+                        &raw const (*self.pending).io,
+                        &mut bytes,
+                        false,
+                    )
+                }
+                .map_err(|_| "watch completion failed")?;
+                if bytes == 0 {
+                    return Err("watch buffer lost");
+                }
+                #[cfg(test)]
+                if bytes >= 12 {
+                    // Only inspect the fixed header in the temporary test tree.
+                    let action = unsafe { (*self.pending).data[1] };
+                    eprintln!("LAB_NOTIFY bytes={bytes} action={action}");
+                }
+                Err("tree changed")
+            }
+            _ => Err("watch event failed"),
         }
     }
 }

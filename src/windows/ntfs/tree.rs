@@ -354,6 +354,9 @@ mod tests {
             independent().unwrap()
         }
         fn handle(&self) -> Owned {
+            // Let setup finish before sampling the stable fixture. This is
+            // outside the measured interval and never hides a scan event.
+            std::thread::sleep(Duration::from_millis(150));
             let file = OpenOptions::new()
                 .access_mode((FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE).0)
                 .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE).0)
@@ -396,33 +399,47 @@ mod tests {
         }
         let small = f.write(b.join("sample.bin"), 4096);
         let root = f.handle();
-        let start = Instant::now();
-        let mut session = Session::start(&root, None).unwrap();
-        let mut order = vec![];
-        let (rows, cached) = session
-            .read(|i, _| order.push((i, start.elapsed())))
-            .unwrap();
-        assert!(!cached);
-        assert_eq!(
-            rows.map(|r| r.size),
-            [
-                Size::Complete(big),
-                Size::Complete(small),
-                Size::Complete(0)
-            ]
-        );
-        assert_eq!(rows[0].visited, 302);
-        assert_eq!(order.iter().map(|x| x.0).collect::<Vec<_>>(), [1, 2, 0]);
-        let now = Instant::now();
-        let (warm, hit) = session.read(|_, _| panic!("revisited a branch")).unwrap();
-        let latency = now.elapsed();
-        assert!(hit);
-        assert_eq!(warm, rows);
-        println!(
-            "LAB_TIMING files=302 first={:?} all={:?} warm={latency:?} allocated={big}",
-            order[0].1, order[2].1
-        );
-        drop(session);
+        let samples = if cfg!(debug_assertions) { 1 } else { 100 };
+        let mut first = Vec::new();
+        let mut all = Vec::new();
+        let mut warm = Vec::new();
+        for _ in 0..samples {
+            let start = Instant::now();
+            let mut session = Session::start(&root, None).unwrap();
+            let mut order = Vec::with_capacity(3);
+            let (rows, cached) = session
+                .read(|i, _| order.push((i, start.elapsed())))
+                .unwrap();
+            let elapsed = start.elapsed();
+            assert!(!cached);
+            assert_eq!(
+                rows.map(|r| r.size),
+                [
+                    Size::Complete(big),
+                    Size::Complete(small),
+                    Size::Complete(0)
+                ]
+            );
+            assert_eq!(rows[0].visited, 302);
+            assert_eq!(order.iter().map(|x| x.0).collect::<Vec<_>>(), [1, 2, 0]);
+            let now = Instant::now();
+            let (again, hit) = session.read(|_, _| panic!("revisited a branch")).unwrap();
+            warm.push(now.elapsed());
+            assert!(hit);
+            assert_eq!(again, rows);
+            first.push(order[0].1);
+            all.push(elapsed);
+        }
+        for (stage, mut times) in [("first", first), ("all", all), ("warm", warm)] {
+            times.sort_unstable();
+            let p = |rank: usize| times[(rank * times.len()).div_ceil(100) - 1].as_nanos();
+            println!(
+                "LAB_TIMING stage={stage} files=302 n={samples} p50_ns={} p95_ns={} max_ns={}",
+                p(50),
+                p(95),
+                p(100)
+            );
+        }
         // Cancellation of a still-pending watch must release its share.
         fs::remove_dir(f.branch(2)).unwrap();
     }
