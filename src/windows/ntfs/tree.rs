@@ -363,11 +363,16 @@ fn cold<'a>(
     let start = session.started;
     let identity = |s: &Session<'_>| (s.root_id, s.volume, s.lab.id, s.anchors.map(|e| e.id));
     let original = identity(&session);
-    for pass in 0..=1 {
+    // Freshly opened nested directories may produce consecutive NTFS
+    // notifications. Three disrupted attempts stop the trial, regardless
+    // of cause. The original session budget applies across all attempts.
+    const ATTEMPTS: usize = 3;
+    for pass in 1..=ATTEMPTS {
         match session.read_into(|slot, row| emit(Some((slot, row))), outline.as_deref_mut()) {
             Ok((rows, false)) => return Ok((session, rows)),
             Ok((_, true)) => return Err("unexpected cache hit"),
-            Err(super::watch::CHANGED) if pass == 0 => {
+            Err(super::watch::CHANGED) if pass == ATTEMPTS => return Err("frequent tree changes"),
+            Err(super::watch::CHANGED) => {
                 if let Some(b) = outline.as_deref_mut() {
                     *b = Builder::lab();
                 }
@@ -406,7 +411,7 @@ fn scan_lab(outline: Option<&mut Builder>) -> Check<[Reading; 3]> {
     let (mut session, rows) = cold(&root, Some(&target), outline, |event| {
         let Some((i, r)) = event else {
             println!(
-                "Дерево изменилось. Предварительные числа отозваны, выполняется один новый расчёт."
+                "Дерево изменилось. Предварительные числа отозваны. Повторный расчёт через 150 мс."
             );
             return;
         };
@@ -601,11 +606,20 @@ mod tests {
         let snapshot = {
             let root = f.handle();
             let mut builder = Builder::lab();
-            let (_session, rows) = cold(&root, None, Some(&mut builder), |_| {}).unwrap();
+            let mut resets = 0;
+            let (_session, rows) = cold(&root, None, Some(&mut builder), |e| {
+                if e.is_none() {
+                    resets += 1
+                }
+            })
+            .unwrap();
+            println!("LAB_SNAPSHOT resets={resets}");
+            assert!(resets <= 2);
             builder.finish(rows).unwrap()
         };
         drop(f);
         let folders = snapshot.folders();
+        assert_eq!(folders.len(), 6);
         assert_eq!(folders[1].total(), direct + nested);
         assert_eq!(folders[1].direct(), direct);
         let child = folders[1].children()[0];
@@ -614,6 +628,32 @@ mod tests {
         assert_eq!(folders[grandchild].name(), "Тесты");
         assert_eq!(folders[grandchild].direct(), nested);
         assert_eq!(folders[grandchild].parent(), Some((child, 0)));
+    }
+
+    #[test]
+    fn native_continuous_changes_stop_after_three_attempts() {
+        let mut f = Fixture::create("busy");
+        let file = f.branch(0).join("active.bin");
+        f.write(file.clone(), 4096);
+        let root = f.handle();
+        let mut attempts = 0;
+        let mut resets = 0;
+        let mut builder = Builder::lab();
+        let result = cold(&root, None, Some(&mut builder), |event| match event {
+            Some((0, _)) => {
+                attempts += 1;
+                // The first row has already been read. Invalidate it on
+                // every attempt without changing the root identities.
+                let mut out = OpenOptions::new().append(true).open(&file).unwrap();
+                out.write_all(&[1; 4096]).unwrap();
+                drop(out);
+                std::thread::sleep(Duration::from_millis(30));
+            }
+            None => resets += 1,
+            _ => {}
+        });
+        assert!(matches!(result, Err("frequent tree changes")));
+        assert_eq!((attempts, resets), (3, 2));
     }
 
     #[test]
