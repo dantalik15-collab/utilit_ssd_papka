@@ -86,21 +86,49 @@ fn validate_directory(h: &Owned, stamp: Entry, volume: u64) -> Check<()> {
     Ok(())
 }
 
+// Identify the three measurement roots before starting the watch. Opening
+// these directory objects can itself make delayed NTFS index updates visible.
+// No descendant is enumerated and no size is accepted during discovery.
+fn discover(parent: &Owned, slot: usize, vol: u64) -> Check<Entry> {
+    let name = NAMES[slot];
+    let entry = lookup(parent, name, true)?;
+    let wide: Vec<_> = name.encode_utf16().collect();
+    let meta = native_open(Request::Metadata {
+        parent: Some(parent),
+        name: &wide,
+        directory: true,
+    })?;
+    let stamp = observe(&meta, entry, vol, true)?;
+    verify(parent, &meta, name, true, vol, stamp)?;
+    Ok(stamp)
+}
+fn confirm_roots(parent: &Owned, vol: u64, anchors: &[Entry; 3]) -> Check<()> {
+    for (i, expected) in anchors.iter().enumerate() {
+        let actual = discover(parent, i, vol)?;
+        if actual.id != expected.id
+            || actual.attrs != expected.attrs
+            || actual.change != expected.change
+        {
+            return Err("measurement root changed");
+        }
+    }
+    Ok(())
+}
+
 struct Branch {
     stack: Vec<Frame>,
     visited: u32,
 }
 impl Branch {
-    fn start(parent: &Owned, slot: usize, vol: u64) -> Check<Self> {
+    fn start(parent: &Owned, slot: usize, vol: u64, entry: Entry) -> Check<Self> {
         let name = NAMES[slot];
-        let entry = lookup(parent, name, true)?;
         let wide: Vec<_> = name.encode_utf16().collect();
         let meta = native_open(Request::Metadata {
             parent: Some(parent),
             name: &wide,
             directory: true,
         })?;
-        let entry = observe(&meta, entry, vol, true)?;
+        validate_directory(&meta, entry, vol)?;
         let h = for_listing(&meta)?;
         verify(parent, &h, name, true, vol, entry)?;
         Ok(Self {
@@ -201,6 +229,7 @@ struct Session<'a> {
     volume: u64,
     root_id: [u8; 16],
     lab: Entry,
+    anchors: [Entry; 3],
     folder: Owned,
     watch: Watch,
     started: Instant,
@@ -217,12 +246,19 @@ impl<'a> Session<'a> {
         let lab = observe(&meta, lab, volume, true)?;
         verify(root, &meta, LAB, true, volume, lab)?;
         let folder = for_listing(&meta)?;
+        let anchors = [
+            discover(&folder, 0, volume)?,
+            discover(&folder, 1, volume)?,
+            discover(&folder, 2, volume)?,
+        ];
         let watch = Watch::start(&meta)?;
+        confirm_roots(&folder, volume, &anchors)?;
         let s = Self {
             root,
             volume,
             root_id: id.FileId.Identifier,
             lab,
+            anchors,
             folder,
             watch,
             started,
@@ -259,6 +295,7 @@ impl<'a> Session<'a> {
         self.publishable()?;
         let start = self.started.elapsed();
         if let Some(rows) = cache.get(start, true) {
+            confirm_roots(&self.folder, self.volume, &self.anchors)?;
             self.publishable()?;
             self.cache = Some(cache);
             return Ok((rows, true));
@@ -268,7 +305,12 @@ impl<'a> Session<'a> {
             || self.check(),
             |i| {
                 if branches[i].is_none() {
-                    branches[i] = Some(Branch::start(&self.folder, i, self.volume)?);
+                    branches[i] = Some(Branch::start(
+                        &self.folder,
+                        i,
+                        self.volume,
+                        self.anchors[i],
+                    )?);
                 }
                 let step = branches[i].as_mut().ok_or("branch")?.advance(self)?;
                 if matches!(step, Step::End | Step::Limit) {
@@ -279,6 +321,7 @@ impl<'a> Session<'a> {
             },
             ready,
         )?;
+        confirm_roots(&self.folder, self.volume, &self.anchors)?;
         self.publishable()?;
         cache.save(start, rows);
         self.cache = Some(cache);
@@ -295,7 +338,8 @@ fn cold<'a>(
 ) -> Check<(Session<'a>, [Reading; 3])> {
     let mut session = Session::start(root, target)?;
     let start = session.started;
-    let original = (session.root_id, session.volume, session.lab.id);
+    let identity = |s: &Session<'_>| (s.root_id, s.volume, s.lab.id, s.anchors.map(|e| e.id));
+    let original = identity(&session);
     for pass in 0..=1 {
         match session.read(|slot, row| emit(Some((slot, row)))) {
             Ok((rows, false)) => return Ok((session, rows)),
@@ -309,7 +353,7 @@ fn cold<'a>(
                 }
                 session = Session::start(root, target)?;
                 session.started = start;
-                if original != (session.root_id, session.volume, session.lab.id) {
+                if original != identity(&session) {
                     return Err("lab replaced");
                 }
             }
