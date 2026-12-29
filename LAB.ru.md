@@ -23,7 +23,9 @@
 | Отдельная проверка NTFS | NtCreateFile для корня, GetVolumeInformationByHandleW, перечисление FileIdExtdDirectoryInfo, относительное открытие по одному имени | Иная ФС, отсутствие доступа, выход за лимит четырёх страниц по 16 КиБ на поиск, небезопасные атрибуты |
 | Контроль файла | FileIdInfo, FileAttributeTagInfo, FileBasicInfo и FileStandardInfo. Повторная сверка родителя, файла и тома | Изменение метаданных или ID, удаление, несколько жёстких ссылок, несоответствие тома |
 
-В прототипе NTFS каталог открывается с FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES и SYNCHRONIZE. Обычный файл получает только последние два права. Разрешено совместное чтение, запись и удаление. Открываются существующие объекты с проверкой типа, OBJ_DONT_REPARSE, FILE_OPEN_REPARSE_POINT, FILE_OPEN_NO_RECALL и FILE_SYNCHRONOUS_IO_NONALERT. При ошибке сохраняется код NTSTATUS в выводе процесса. Требуется экспериментально установить совместимость флагов.
+[Первый прогон на Windows Server 2025](https://github.com/dantalik15-collab/utilit_ssd_papka/actions/runs/52545636651) вернул STATUS_INVALID_PARAMETER (0xC000000D) для каталога при маске прав 0x100081 и флагах 0x600021. Прежняя схема остановилась до чтения файла.
+
+Теперь NtCreateFile по имени запрашивает только FILE_READ_ATTRIBUTES и SYNCHRONIZE, с OBJ_DONT_REPARSE, FILE_OPEN_REPARSE_POINT, FILE_OPEN_NO_RECALL и FILE_SYNCHRONOUS_IO_NONALERT. Для обычного файла задан FILE_NON_DIRECTORY_FILE. Для ожидаемого каталога проверяются тип, атрибуты, ID, идентификатор тома и состояние удаления. Право FILE_LIST_DIRECTORY запрашивается через [ReOpenFile](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-reopenfile) по ещё открытому дескриптору проверенного каталога. Используются FILE_FLAG_BACKUP_SEMANTICS для открытия каталога, FILE_FLAG_OPEN_REPARSE_POINT и FILE_FLAG_OPEN_NO_RECALL. Привилегии резервного копирования не включаются. Требуется совпадение ID и тома до и после. Во всех вызовах разрешено совместное чтение, запись и удаление. Открытие по имени с битом FILE_LIST_DIRECTORY, совпадающим с FILE_READ_DATA, исключено. Повторных попыток с ослабленными флагами нет.
 
 ## Контрольные прогоны
 

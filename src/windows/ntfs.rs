@@ -39,10 +39,11 @@ fn open(parent: Option<&Owned>, name: &str, directory: bool) -> Check<Owned> {
     };
     let mut handle = HANDLE::default();
     let mut status = IO_STATUS_BLOCK::default();
-    let mut access = FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+    // By name, never request the overlapping LIST_DIRECTORY/READ_DATA bit.
+    // DIRECTORY_FILE + both anti-recall/reparse guards can yield INVALID_PARAMETER.
+    let access = FILE_READ_ATTRIBUTES | SYNCHRONIZE;
     let kind = if directory {
-        access |= FILE_LIST_DIRECTORY;
-        nt::FILE_DIRECTORY_FILE
+        nt::NTCREATEFILE_CREATE_OPTIONS(0)
     } else {
         nt::FILE_NON_DIRECTORY_FILE
     };
@@ -108,6 +109,39 @@ fn identify(h: &Owned, dir: bool) -> Check<FILE_ID_INFO> {
     Ok(id)
 }
 
+/// A live, verified directory object cannot turn into a regular file. Do not
+/// resolve its name again when requesting the overlapping listing right.
+fn for_listing(meta: &Owned) -> Check<Owned> {
+    let before = identify(meta, true)?;
+    let stat = info!(meta, FileStandardInfo, FILE_STANDARD_INFO);
+    if stat.Directory == 0 || stat.DeletePending != 0 {
+        return Err("not a live directory");
+    }
+    let access = FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+    let flags =
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_OPEN_NO_RECALL;
+    // SAFETY: ReOpenFile targets the same object by its still-live handle.
+    // BACKUP_SEMANTICS is required for directories; no privileges are enabled.
+    let h = Owned(
+        unsafe {
+            ReOpenFile(
+                meta.0,
+                access.0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                flags,
+            )
+        }
+        .map_err(|e| {
+            eprintln!("ReOpenFile HRESULT={:#x}", e.code().0);
+            "directory reopen"
+        })?,
+    );
+    if identify(&h, true)? != before || identify(meta, true)? != before {
+        return Err("directory identity changed");
+    }
+    Ok(h)
+}
+
 #[repr(align(8))]
 struct Page([u8; 16384]);
 
@@ -166,7 +200,8 @@ pub fn sample() -> Check<u64> {
     if fs[..5] != [78, 84, 70, 83, 0] {
         return Err("NTFS required");
     }
-    let bytes = measure_lab(&root)?;
+    let listing = for_listing(&root)?;
+    let bytes = measure_lab(&listing)?;
     if device()? != target {
         return Err("drive changed");
     }
@@ -175,7 +210,9 @@ pub fn sample() -> Check<u64> {
 fn measure_lab(root: &Owned) -> Check<u64> {
     let vol = identify(root, true)?.VolumeSerialNumber;
     let lab = lookup(root, LAB, true)?;
-    let folder = open(Some(root), LAB, true)?;
+    let metadata = open(Some(root), LAB, true)?;
+    verify(root, &metadata, LAB, true, vol, lab)?;
+    let folder = for_listing(&metadata)?;
     verify(root, &folder, LAB, true, vol, lab)?;
     let file = lookup(&folder, SAMPLE, false)?;
     verify(root, &folder, LAB, true, vol, lab)?;
@@ -224,10 +261,13 @@ mod tests {
         let root = Owned(HANDLE(root.into_raw_handle()));
         let bytes = measure_lab(&root).expect("native test fixture was rejected");
         let entry = lookup(&root, LAB, true).unwrap();
-        let lab = open(Some(&root), LAB, true).unwrap();
+        let meta = open(Some(&root), LAB, true).unwrap();
+        let lab = for_listing(&meta).unwrap();
         assert_eq!(identify(&lab, true).unwrap().FileId.Identifier, entry.id);
         let sample = lookup(&lab, SAMPLE, false).unwrap();
         assert_eq!(bytes, sample.allocated as u64);
+        let ordinary = open(Some(&lab), SAMPLE, false).unwrap();
+        assert!(for_listing(&ordinary).is_err());
         assert!(lookup(&lab, SAMPLE, true).is_err());
         assert!(open(Some(&lab), "wrong.bin", false).is_err());
         assert!(open(Some(&lab), SAMPLE, true).is_err());
