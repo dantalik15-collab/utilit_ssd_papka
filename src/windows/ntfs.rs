@@ -23,8 +23,36 @@ fn open(parent: Option<&Owned>, name: &str, directory: bool) -> Check<Owned> {
     if parent.is_some() && !matches!((name, directory), (LAB, true) | (SAMPLE, false)) {
         return Err("unexpected component");
     }
-    let mut chars: Vec<_> = name.encode_utf16().collect();
-    let len = u16::try_from(chars.len() * 2).map_err(|_| "length")?;
+    native_open(Request::Metadata {
+        parent,
+        name,
+        directory,
+    })
+}
+
+enum Request<'a> {
+    Metadata {
+        parent: Option<&'a Owned>,
+        name: &'a str,
+        directory: bool,
+    },
+    Listing(&'a Owned),
+}
+
+fn native_open(request: Request<'_>) -> Check<Owned> {
+    let base = FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+    let (parent, name, directory, access) = match request {
+        Request::Metadata {
+            parent,
+            name,
+            directory,
+        } => (parent, name, directory, base),
+        // An empty relative name reopens the object of the live directory
+        // handle. Never pass a caller-controlled child name with LIST_DIRECTORY.
+        Request::Listing(dir) => (Some(dir), "", true, base | FILE_LIST_DIRECTORY),
+    };
+    let mut chars: Vec<_> = name.encode_utf16().chain([0]).collect();
+    let len = u16::try_from((chars.len() - 1) * 2).map_err(|_| "length")?;
     let string = UNICODE_STRING {
         Length: len,
         MaximumLength: len,
@@ -41,7 +69,7 @@ fn open(parent: Option<&Owned>, name: &str, directory: bool) -> Check<Owned> {
     let mut status = IO_STATUS_BLOCK::default();
     // By name, never request the overlapping LIST_DIRECTORY/READ_DATA bit.
     // DIRECTORY_FILE + both anti-recall/reparse guards can yield INVALID_PARAMETER.
-    let access = FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+
     let kind = if directory {
         nt::NTCREATEFILE_CREATE_OPTIONS(0)
     } else {
@@ -117,25 +145,7 @@ fn for_listing(meta: &Owned) -> Check<Owned> {
     if stat.Directory == 0 || stat.DeletePending != 0 {
         return Err("not a live directory");
     }
-    let access = FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
-    let flags =
-        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_OPEN_NO_RECALL;
-    // SAFETY: ReOpenFile targets the same object by its still-live handle.
-    // BACKUP_SEMANTICS is required for directories; no privileges are enabled.
-    let h = Owned(
-        unsafe {
-            ReOpenFile(
-                meta.0,
-                access.0,
-                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                flags,
-            )
-        }
-        .map_err(|e| {
-            eprintln!("ReOpenFile HRESULT={:#x}", e.code().0);
-            "directory reopen"
-        })?,
-    );
+    let h = native_open(Request::Listing(meta))?;
     if identify(&h, true)? != before || identify(meta, true)? != before {
         return Err("directory identity changed");
     }
