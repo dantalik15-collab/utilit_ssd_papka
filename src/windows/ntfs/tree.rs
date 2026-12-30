@@ -1072,15 +1072,15 @@ mod tests {
                 return;
             };
             delivered.push(i);
-            if i == 2 {
-                // Both empty siblings have been delivered. The first branch
+            if i == 1 {
+                // The first empty sibling has been delivered. The first branch
                 // still has 16 unconsumed names in its 16 KiB page.
                 assert_eq!(ITEM_OPENS.get(), 32);
                 volume::SIMULATED.set(Some(Ok(mock_volume(13))));
             }
         });
         assert!(matches!(result, Err("drive changed")));
-        assert_eq!(delivered, [1, 2]);
+        assert_eq!(delivered, [1]);
         assert_eq!(ITEM_OPENS.get(), 32);
         println!("LAB_FS paused before=32 after=32 published=false");
     }

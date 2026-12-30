@@ -66,59 +66,65 @@ pub fn run_with<const N: usize, E>(
     let mut rows = [Reading::default(); N];
     let mut bytes = [0u128; N];
     let mut remaining = N;
-    // Give small siblings an earlier turn without pushing medium ones
-    // behind a 1024-entry slice. This changes neither the page nor its cursor.
-    let initial: &[u32] = match schedule {
-        Schedule::Baseline => &[128],
-        Schedule::ShortStart => &[32, 96],
+    // Lend a turn to one neighbour, then finish the first folder's
+    // original budget. Splitting every folder would delay the first answer
+    // until the second round on a level of exactly 32-entry folders.
+    let (prefix, start): (&[(usize, u32)], usize) = match schedule {
+        Schedule::ShortStart if N >= 2 => (&[(0, 32), (1, 128), (0, 96)], 2),
+        _ => (&[], 0),
     };
-    let mut turns = initial.iter();
-    while remaining > 0 {
-        let quantum = turns.next().copied().unwrap_or(1024);
-        for (index, row) in rows.iter_mut().enumerate() {
-            if row.size != Size::Pending {
-                continue;
-            }
-            for _ in 0..quantum {
-                valid()?;
-                let step = advance(index)?;
-                match step {
-                    Step::End => {
-                        row.size = if row.skipped == 0 {
-                            Size::Complete(bytes[index])
-                        } else {
-                            Size::Partial(bytes[index])
-                        }
-                    }
-                    Step::RootDenied => row.size = Size::Denied,
-                    Step::Limit => row.size = Size::Limited,
-                    _ if row.visited >= MAX_ENTRIES => row.size = Size::Limited,
-                    _ => {
-                        row.visited += 1;
-                        match step {
-                            Step::Bytes(n) => {
-                                // The entry cap also bounds the sum below 2^78.
-                                bytes[index] += u128::from(n);
-                            }
-                            Step::Skip => row.skipped += 1,
-                            Step::HardLink => {
-                                row.hard_links += 1;
-                                row.skipped += 1;
-                            }
-                            Step::ChildDenied => {
-                                row.denied += 1;
-                                row.skipped += 1;
-                            }
-                            _ => {}
-                        }
-                        continue;
+    let turns = prefix
+        .iter()
+        .copied()
+        .chain((start..N).map(|i| (i, 128)))
+        .chain((0..N).cycle().map(|i| (i, 1024)));
+    for (index, quantum) in turns {
+        if remaining == 0 {
+            break;
+        }
+        let row = &mut rows[index];
+        if row.size != Size::Pending {
+            continue;
+        }
+        for _ in 0..quantum {
+            valid()?;
+            let step = advance(index)?;
+            match step {
+                Step::End => {
+                    row.size = if row.skipped == 0 {
+                        Size::Complete(bytes[index])
+                    } else {
+                        Size::Partial(bytes[index])
                     }
                 }
-                valid()?;
-                ready(index, *row);
-                remaining -= 1;
-                break;
+                Step::RootDenied => row.size = Size::Denied,
+                Step::Limit => row.size = Size::Limited,
+                _ if row.visited >= MAX_ENTRIES => row.size = Size::Limited,
+                _ => {
+                    row.visited += 1;
+                    match step {
+                        Step::Bytes(n) => {
+                            // The entry cap also bounds the sum below 2^78.
+                            bytes[index] += u128::from(n);
+                        }
+                        Step::Skip => row.skipped += 1,
+                        Step::HardLink => {
+                            row.hard_links += 1;
+                            row.skipped += 1;
+                        }
+                        Step::ChildDenied => {
+                            row.denied += 1;
+                            row.skipped += 1;
+                        }
+                        _ => {}
+                    }
+                    continue;
+                }
             }
+            valid()?;
+            ready(index, *row);
+            remaining -= 1;
+            break;
         }
     }
     valid()?;

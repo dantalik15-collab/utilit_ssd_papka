@@ -180,10 +180,10 @@ fn short_start_helps_small_siblings_without_stranding_medium_ones() {
     let (old, expected) = measure(scan::Schedule::Baseline, 16);
     let (new, actual) = measure(scan::Schedule::default(), 16);
     assert_eq!(old, [(1, 144), (2, 144), (0, 4016)]);
-    assert_eq!(new, [(1, 48), (2, 48), (0, 4016)]);
+    assert_eq!(new, [(1, 48), (2, 144), (0, 4016)]);
     assert_eq!(expected, actual);
     let (new, _) = measure(scan::Schedule::default(), 60);
-    assert_eq!(new, [(2, 64), (1, 188), (0, 4060)]);
+    assert_eq!(new, [(1, 92), (2, 188), (0, 4060)]);
 }
 
 #[test]
@@ -245,4 +245,75 @@ fn cancellation_between_siblings_prevents_resuming_a_partial_branch() {
     );
     assert_eq!(result, Err("stop"));
     assert_eq!(processed, 32);
+}
+
+#[test]
+fn equal_folders_do_not_all_wait_at_the_short_turn_boundary() {
+    for n in [31u32, 32, 33, 127] {
+        let mut left = [n; 20];
+        let count = Cell::new(0);
+        let mut order = Vec::new();
+        scan::run::<20, ()>(
+            || Ok(()),
+            |i| {
+                if left[i] == 0 {
+                    return Ok(End);
+                }
+                count.set(count.get() + 1);
+                left[i] -= 1;
+                Ok(Bytes(1))
+            },
+            |_, _| order.push(count.get()),
+        )
+        .unwrap();
+        assert_eq!(order[0], if n < 32 { n } else { 32 + n });
+        assert_eq!(order[18], 19 * n);
+        assert_eq!(order[19], 20 * n);
+    }
+}
+
+#[test]
+fn no_work_for_an_empty_level() {
+    assert_eq!(
+        scan::run::<0, ()>(|| Ok(()), |_| panic!(), |_, _| panic!()),
+        Ok([])
+    );
+}
+
+#[test]
+fn paired_schedules_agree_across_mixed_levels() {
+    fn scan_sizes(plan: scan::Schedule, sizes: [u32; 3]) -> [Reading; 3] {
+        let mut left = sizes;
+        let mut ready = [false; 3];
+        let result = scan::run_with::<3, ()>(
+            plan,
+            || Ok(()),
+            |i| {
+                if left[i] == 0 {
+                    return Ok(End);
+                }
+                left[i] -= 1;
+                Ok(Bytes(1))
+            },
+            |i, row| {
+                assert!(!ready[i]);
+                ready[i] = true;
+                assert_eq!(row.size, Size::Complete(sizes[i].into()));
+            },
+        )
+        .unwrap();
+        assert_eq!(ready, [true; 3]);
+        result
+    }
+    for i in [
+        0, 1, 16, 31, 32, 33, 96, 127, 128, 129, 1151, 1152, 1153, 10_000,
+    ] {
+        for j in 0..=512 {
+            let sizes = [i, j, 512 - j];
+            assert_eq!(
+                scan_sizes(scan::Schedule::Baseline, sizes),
+                scan_sizes(scan::Schedule::default(), sizes)
+            );
+        }
+    }
 }
