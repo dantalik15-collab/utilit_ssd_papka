@@ -23,6 +23,13 @@ fn check_cancelled(stop: &AtomicBool) -> Check<()> {
         Ok(())
     }
 }
+fn check_budget(stop: &AtomicBool, started: Instant) -> Check<()> {
+    check_cancelled(stop)?;
+    if started.elapsed() >= Duration::from_secs(12) {
+        return Err("lab deadline");
+    }
+    Ok(())
+}
 #[cfg(test)]
 thread_local! { static PAGE_ALLOCS: std::cell::Cell<u32> = const {std::cell::Cell::new(0)}; }
 
@@ -113,9 +120,12 @@ fn validate_directory(h: &Owned, stamp: Entry, volume: u64) -> Check<()> {
 // Identify the three measurement roots before starting the watch. Opening
 // these directory objects can itself make delayed NTFS index updates visible.
 // No descendant is enumerated and no size is accepted during discovery.
-fn discover(parent: &Owned, slot: usize, vol: u64) -> Check<Entry> {
+fn discover(parent: &Owned, slot: usize, vol: u64, expected: Option<[u8; 16]>) -> Check<Entry> {
     let name = NAMES[slot];
     let entry = lookup(parent, name, true)?;
+    if expected.is_some_and(|id| id != entry.id) {
+        return Err("measurement root changed");
+    }
     let mut buf = [0; 256];
     let wide = wide_name(name, &mut buf)?;
     let meta = native_open(Request::Metadata {
@@ -129,7 +139,7 @@ fn discover(parent: &Owned, slot: usize, vol: u64) -> Check<Entry> {
 }
 fn confirm_roots(parent: &Owned, vol: u64, anchors: &[Entry; 3]) -> Check<()> {
     for (i, expected) in anchors.iter().enumerate() {
-        let actual = discover(parent, i, vol)?;
+        let actual = discover(parent, i, vol, Some(expected.id))?;
         if actual.id != expected.id
             || actual.attrs != expected.attrs
             || actual.change != expected.change
@@ -288,6 +298,15 @@ impl Branch {
     }
 }
 
+/// Pin the verified objects across cold retries. Timestamps may advance
+/// after ordinary writes. A new object at any of the same names is rejected.
+struct Identity {
+    volume: u64,
+    root: [u8; 16],
+    lab: [u8; 16],
+    branches: [[u8; 16]; 3],
+}
+
 /// A session cannot outlive its one-shot watch. No cached paths or open files.
 struct Session<'a> {
     stop: &'a AtomicBool,
@@ -304,24 +323,48 @@ struct Session<'a> {
 }
 impl<'a> Session<'a> {
     fn start(root: &'a Owned, target: Option<Volume>, stop: &'a AtomicBool) -> Check<Self> {
-        check_cancelled(stop)?;
-        let started = Instant::now();
+        Self::start_matching(root, target, stop, Instant::now(), None)
+    }
+    fn identity(&self) -> Identity {
+        Identity {
+            volume: self.volume,
+            root: self.root_id,
+            lab: self.lab.id,
+            branches: self.anchors.map(|e| e.id),
+        }
+    }
+    fn start_matching(
+        root: &'a Owned,
+        target: Option<Volume>,
+        stop: &'a AtomicBool,
+        started: Instant,
+        pinned: Option<&Identity>,
+    ) -> Check<Self> {
+        let checkpoint = || check_budget(stop, started);
+        checkpoint()?;
         if let Some(expected) = target {
             volume::verify(expected)?;
         }
         let id = identify(root, true)?;
         let volume = id.VolumeSerialNumber;
+        if pinned.is_some_and(|p| p.volume != volume || p.root != id.FileId.Identifier) {
+            return Err("drive changed");
+        }
         let lab = lookup(root, LAB, true)?;
+        if pinned.is_some_and(|p| p.lab != lab.id) {
+            return Err("lab replaced");
+        }
+        checkpoint()?;
         let meta = open(Some(root), LAB, true)?;
         let lab = observe(&meta, lab, volume, true)?;
         verify(root, &meta, LAB, true, volume, lab)?;
         let folder = for_listing(&meta)?;
         let anchor = |slot| {
-            check_cancelled(stop)?;
-            discover(&folder, slot, volume)
+            checkpoint()?;
+            discover(&folder, slot, volume, pinned.map(|p| p.branches[slot]))
         };
         let anchors = [anchor(0)?, anchor(1)?, anchor(2)?];
-        check_cancelled(stop)?;
+        checkpoint()?;
         let watch = Watch::start(&meta)?;
         confirm_roots(&folder, volume, &anchors)?;
         let s = Self {
@@ -341,10 +384,7 @@ impl<'a> Session<'a> {
         Ok(s)
     }
     fn check(&self) -> Check<()> {
-        check_cancelled(self.stop)?;
-        if self.started.elapsed() >= Duration::from_secs(12) {
-            return Err("lab deadline");
-        }
+        check_budget(self.stop, self.started)?;
         self.watch.check()
     }
     // Check once per directory page and before delivery, not for each file.
@@ -361,6 +401,19 @@ impl<'a> Session<'a> {
     fn read(&mut self, ready: impl FnMut(usize, Reading)) -> Check<([Reading; 3], bool)> {
         self.read_into(Schedule::default(), ready, None, &mut |_| {})
     }
+    /// A renderer must never start a fresh traversal to replace a lost hit.
+    /// Any failed validation consumes this session's cache permanently.
+    fn cached(&mut self) -> Check<Option<[Reading; 3]>> {
+        let mut cache = self.cache.take().ok_or("session revoked")?;
+        self.boundary()?;
+        let hit = cache.get(self.started.elapsed(), true);
+        if hit.is_some() {
+            confirm_roots(&self.folder, self.volume, &self.anchors)?;
+            self.boundary()?;
+        }
+        self.cache = Some(cache);
+        Ok(hit)
+    }
     fn read_into(
         &mut self,
         schedule: Schedule,
@@ -368,17 +421,11 @@ impl<'a> Session<'a> {
         mut outline: Option<&mut Builder>,
         progress: &mut dyn FnMut(u32),
     ) -> Check<([Reading; 3], bool)> {
-        // An error at any point permanently revokes this session, even if a
-        // directory later reappears under its old name.
-        let mut cache = self.cache.take().ok_or("session revoked")?;
-        self.boundary()?;
-        let start = self.started.elapsed();
-        if let Some(rows) = cache.get(start, true) {
-            confirm_roots(&self.folder, self.volume, &self.anchors)?;
-            self.boundary()?;
-            self.cache = Some(cache);
+        if let Some(rows) = self.cached()? {
             return Ok((rows, true));
         }
+        let mut cache = self.cache.take().ok_or("session revoked")?;
+        let start = self.started.elapsed();
         let mut branches: [Option<Branch>; 3] = [None, None, None];
         let mut previous = None;
         let mut visited = 0u32;
@@ -470,8 +517,7 @@ fn cold_with<'a>(
 ) -> Check<(Session<'a>, [Reading; 3])> {
     let mut session = Session::start(root, target, stop)?;
     let start = session.started;
-    let identity = |s: &Session<'_>| (s.root_id, s.volume, s.lab.id, s.anchors.map(|e| e.id));
-    let original = identity(&session);
+    let original = session.identity();
     // Freshly opened nested directories may produce consecutive NTFS
     // notifications. Three disrupted attempts stop the trial, regardless
     // of cause. The original session budget applies across all attempts.
@@ -492,16 +538,12 @@ fn cold_with<'a>(
                 }
                 emit(None);
                 drop(session);
-                check_cancelled(stop)?;
-                std::thread::sleep(Duration::from_millis(150));
-                if start.elapsed() >= Duration::from_secs(12) {
-                    return Err("lab deadline");
+                let pause = Instant::now();
+                while let Some(left) = Duration::from_millis(150).checked_sub(pause.elapsed()) {
+                    check_budget(stop, start)?;
+                    std::thread::sleep(left.min(Duration::from_millis(15)));
                 }
-                session = Session::start(root, target, stop)?;
-                session.started = start;
-                if original != identity(&session) {
-                    return Err("lab replaced");
-                }
+                session = Session::start_matching(root, target, stop, start, Some(&original))?;
             }
             Err(reason) => return Err(reason),
         }
@@ -782,6 +824,66 @@ mod tests {
         assert!(!session.read(|_, _| {}).unwrap().1);
         assert_eq!(EXCLUDED_OPENS.get(), 0);
         println!("LAB_FS offline attempts_to_open_file=0 cached=false");
+    }
+
+    #[test]
+    fn retry_rejects_same_name_replacement_before_native_open() {
+        for (i, label) in ["pinlab", "pinbranch"].into_iter().enumerate() {
+            let f = Fixture::create(label);
+            let root = f.handle();
+            PINNED_OPENS.set([0, 0]);
+            let pin = Session::start(&root, None, &UNINTERRUPTED)
+                .unwrap()
+                .identity();
+            assert!(PINNED_OPENS.get()[i] > 0);
+            let path = if i == 0 {
+                f.root.join(LAB)
+            } else {
+                f.branch(0)
+            };
+            let saved = f.root.join("saved");
+            fs::rename(&path, &saved).unwrap();
+            fs::create_dir(&path).unwrap();
+            PINNED_OPENS.set([0, 0]);
+            let reason =
+                Session::start_matching(&root, None, &UNINTERRUPTED, Instant::now(), Some(&pin))
+                    .err();
+            let counts = PINNED_OPENS.get();
+            fs::remove_dir(&path).unwrap();
+            fs::rename(&saved, &path).unwrap();
+            assert_eq!(
+                reason,
+                Some(if i == 0 {
+                    "lab replaced"
+                } else {
+                    "measurement root changed"
+                })
+            );
+            assert_eq!(counts[i], 0);
+        }
+        println!("LAB_IDENTITY replacements=2 replacement_opens=0");
+    }
+
+    #[test]
+    fn cold_rename_stops_after_first_preview_without_retry() {
+        let f = Fixture::create("coldrename");
+        let root = f.handle();
+        let path = f.branch(0);
+        let saved = path.with_file_name("previous");
+        let mut order = Vec::new();
+        let reason = cold(&root, None, None, |event| {
+            order.push(event.map(|x| x.0));
+            if order.len() == 1 {
+                fs::rename(&path, &saved).unwrap();
+                fs::create_dir(&path).unwrap();
+            }
+        })
+        .err();
+        fs::remove_dir(&path).unwrap();
+        fs::rename(&saved, &path).unwrap();
+        assert_eq!(reason, Some(super::super::watch::MEMBERSHIP));
+        assert_eq!(order, [Some(0)]);
+        println!("LAB_IDENTITY cold_rename=true previews=1 retries=0");
     }
 
     #[test]

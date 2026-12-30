@@ -68,15 +68,7 @@ fn paint_live(
     light: bool,
     inspect: impl FnOnce(&[u32], folder_meter::overlay::Plan),
 ) -> Check<()> {
-    s.boundary()?;
-    let rows = s
-        .cache
-        .as_mut()
-        .ok_or("session revoked")?
-        .get(s.started.elapsed(), true)
-        .ok_or("no complete result")?;
-    confirm_roots(&s.folder, s.volume, &s.anchors)?;
-    s.boundary()?;
+    let rows = s.cached()?.ok_or("no complete result")?;
     let mut sizes = [0; 3];
     for (i, row) in rows.iter().enumerate() {
         let Size::Complete(n) = row.size else {
@@ -89,6 +81,28 @@ fn paint_live(
         inspect(pixels, plan);
         Ok(())
     })
+}
+
+#[test]
+fn cached_sizes_are_revoked_even_when_original_name_is_restored() {
+    let f = Fixture::create("warmrename");
+    let root = f.handle();
+    let (mut session, rows) = cold(&root, None, None, |_| {}).unwrap();
+    assert_eq!(session.cached().unwrap(), Some(rows));
+    let path = f.branch(0);
+    let saved = path.with_file_name("previous");
+    fs::rename(&path, &saved).unwrap();
+    fs::create_dir(&path).unwrap();
+    let event = session.watch.wait(2000);
+    fs::remove_dir(&path).unwrap();
+    fs::rename(&saved, &path).unwrap();
+    assert_eq!(event, Err(super::super::watch::MEMBERSHIP));
+    assert!(session.cached().is_err());
+    assert_eq!(session.cached(), Err("session revoked"));
+    drop(session);
+    let (_, fresh) = cold(&root, None, None, |_| {}).unwrap();
+    assert_eq!(fresh, rows);
+    println!("LAB_IDENTITY restored=true stale_hits=0 fresh_scan=true");
 }
 
 #[test]
@@ -184,6 +198,7 @@ fn measured_bars_follow_identity_and_stop_after_mutation_or_cancel() {
     drop(writer);
     assert_eq!(session.watch.wait(2000), Err(super::super::watch::CHANGED));
     assert!(paint_live(&mut session, &frame, false, |_, _| panic!("stale")).is_err());
+    assert_eq!(session.cached(), Err("session revoked"));
     drop(session);
     let (mut fresh, _) = cold_with(
         &root,
@@ -200,5 +215,6 @@ fn measured_bars_follow_identity_and_stop_after_mutation_or_cancel() {
         paint_live(&mut fresh, &frame, false, |_, _| panic!("cancelled")),
         Err("scan cancelled")
     );
+    assert_eq!(fresh.cached(), Err("session revoked"));
     println!("LAB_INDICATORS ntfs=true permutations=6 frames=12 stale=0 cancelled=0");
 }

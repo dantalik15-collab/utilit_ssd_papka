@@ -206,3 +206,112 @@ fn only_known_local_attributes_may_pass() {
     assert!(!allowed_object(0x90, 0, [1; 16], true));
     assert!(!allowed_object(0x10, 0xa0000003, [1; 16], true));
 }
+
+/// Only a well-formed batch consisting entirely of FILE_ACTION_MODIFIED
+/// may start another cold pass. Read aligned headers, never names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Notification {
+    Modified,
+    Membership,
+}
+
+pub fn notification(words: &[u32], bytes: usize) -> Result<Notification, InvalidRecord> {
+    if !(14..=16_384).contains(&bytes) || bytes > size_of_val(words) {
+        return Err(InvalidRecord);
+    }
+    let mut offset = 0;
+    let mut result = Notification::Modified;
+    loop {
+        let remaining = bytes - offset;
+        if remaining < 14 {
+            return Err(InvalidRecord);
+        }
+        let header = &words[offset / 4..];
+        let next = header[0] as usize;
+        match header[1] {
+            3 => {}
+            1 | 2 | 4 | 5 => result = Notification::Membership,
+            _ => return Err(InvalidRecord),
+        }
+        let len = header[2] as usize;
+        if len == 0 || !len.is_multiple_of(2) || len > remaining - 12 {
+            return Err(InvalidRecord);
+        }
+        let end = 12 + len;
+        if next == 0 {
+            return if remaining == end
+                || remaining == end.next_multiple_of(4)
+                || remaining == end.next_multiple_of(8)
+            {
+                Ok(result)
+            } else {
+                Err(InvalidRecord)
+            };
+        }
+        if next > remaining || (next != end.next_multiple_of(4) && next != end.next_multiple_of(8))
+        {
+            return Err(InvalidRecord);
+        }
+        offset += next;
+    }
+}
+
+#[cfg(test)]
+mod notification_tests {
+    use super::{Notification::*, notification};
+
+    #[test]
+    fn membership_wins_even_after_a_modification() {
+        for action in 1..=5 {
+            let single = [0, action, 2, 0xffff_ffff];
+            let expected = if action == 3 { Modified } else { Membership };
+            for bytes in [14, 16] {
+                assert_eq!(notification(&single, bytes), Ok(expected));
+            }
+            for (a, b) in [(3, action), (action, 3)] {
+                assert_eq!(notification(&[16, a, 4, 0, 0, b, 2, 0], 30), Ok(expected));
+            }
+        }
+    }
+
+    #[test]
+    fn malformed_or_overflowed_batches_are_not_retryable() {
+        let mut pair = [16, 3, 4, 0, 0, 3, 2, 0];
+        for bytes in (0..30).chain([31, 33, 16385, usize::MAX]) {
+            assert!(notification(&pair, bytes).is_err());
+        }
+        for (i, bad) in [
+            (0, 0),
+            (0, 12),
+            (0, 15),
+            (0, 20),
+            (0, u32::MAX),
+            (1, 0),
+            (1, 6),
+            (2, 6),
+            (2, u32::MAX),
+            (4, 16),
+            (5, 9),
+            (6, 0),
+            (6, 1),
+            (6, 4),
+        ] {
+            let old = std::mem::replace(&mut pair[i], bad);
+            assert!(notification(&pair, 30).is_err());
+            pair[i] = old;
+        }
+    }
+
+    #[test]
+    fn exact_buffer_limit_checks_the_last_action() {
+        let mut page = [0u32; 4096];
+        for record in page.as_chunks_mut::<4>().0 {
+            record.copy_from_slice(&[16, 3, 4, 0]);
+        }
+        page[4092] = 0;
+        assert_eq!(notification(&page, 16384), Ok(Modified));
+        page[4093] = 5;
+        assert_eq!(notification(&page, 16384), Ok(Membership));
+        assert!(notification(&page, 16383).is_err());
+    }
+}

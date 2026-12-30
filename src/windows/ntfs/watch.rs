@@ -1,6 +1,7 @@
 //! One-shot change detector. A signal, overflow or error invalidates all results.
 //! Never decode filenames and never reset the event during the measurement.
 use super::{Check, Owned, reopen};
+use folder_meter::records::{Notification, notification};
 use windows::Win32::{
     Foundation::*,
     Storage::FileSystem::*,
@@ -8,6 +9,14 @@ use windows::Win32::{
 };
 
 pub(super) const CHANGED: &str = "tree changed";
+pub(super) const MEMBERSHIP: &str = "tree membership changed";
+
+const _: () = {
+    assert!(std::mem::offset_of!(FILE_NOTIFY_INFORMATION, FileName) == 12);
+    assert!(FILE_ACTION_ADDED.0 == 1 && FILE_ACTION_REMOVED.0 == 2);
+    assert!(FILE_ACTION_MODIFIED.0 == 3);
+    assert!(FILE_ACTION_RENAMED_OLD_NAME.0 == 4 && FILE_ACTION_RENAMED_NEW_NAME.0 == 5);
+};
 
 struct Storage {
     io: OVERLAPPED,
@@ -85,16 +94,14 @@ impl Watch {
                     )
                 }
                 .map_err(|_| "watch completion failed")?;
-                if !(12..=16384).contains(&bytes) {
-                    return Err("watch buffer lost");
+                // SAFETY: successful completion above ends kernel access.
+                // This one-shot buffer remains owned until Watch is dropped.
+                let data = unsafe { &(*self.pending).data };
+                match notification(data, bytes as usize) {
+                    Ok(Notification::Modified) => Err(CHANGED),
+                    Ok(Notification::Membership) => Err(MEMBERSHIP),
+                    Err(_) => Err("watch buffer lost"),
                 }
-                #[cfg(test)]
-                {
-                    // Only inspect the fixed header in the temporary test tree.
-                    let action = unsafe { (*self.pending).data[1] };
-                    eprintln!("LAB_NOTIFY bytes={bytes} action={action}");
-                }
-                Err(CHANGED)
             }
             _ => Err("watch event failed"),
         }

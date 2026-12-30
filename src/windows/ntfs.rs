@@ -46,6 +46,7 @@ fn open(parent: Option<&Owned>, name: &str, directory: bool) -> Check<Owned> {
 
 #[cfg(test)]
 thread_local! {
+    static PINNED_OPENS: std::cell::Cell<[u32;2]> = const {std::cell::Cell::new([0;2])};
     static EXCLUDED_OPENS: std::cell::Cell<u32> = const {std::cell::Cell::new(0)};
     static ITEM_OPENS: std::cell::Cell<u32> = const {std::cell::Cell::new(0)};
 }
@@ -61,6 +62,25 @@ enum Request<'a> {
 }
 
 fn native_open(request: Request<'_>) -> Check<Owned> {
+    #[cfg(test)]
+    if let Request::Metadata {
+        name,
+        directory: true,
+        ..
+    } = &request
+    {
+        let mut counts = PINNED_OPENS.get();
+        if name.iter().copied().eq(LAB.encode_utf16()) {
+            counts[0] += 1;
+        } else if name
+            .iter()
+            .copied()
+            .eq(folder_meter::binding::NAMES[0].encode_utf16())
+        {
+            counts[1] += 1;
+        }
+        PINNED_OPENS.set(counts);
+    }
     #[cfg(test)]
     if let Request::Metadata { name, .. } = &request
         && name.iter().copied().eq("redirect".encode_utf16())

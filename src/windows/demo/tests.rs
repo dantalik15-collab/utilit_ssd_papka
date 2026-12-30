@@ -263,6 +263,18 @@ fn summary_never_turns_skips_into_zero_or_full_width() {
     let failed = Notice::stopped("access denied").unwrap();
     assert!(failed.data.labels.iter().all(|label| label == "—"));
     assert!(failed.details[0].contains("Нет доступа"));
+    for reason in [
+        "tree membership changed",
+        "lab replaced",
+        "measurement root changed",
+    ] {
+        let stopped = Notice::stopped(reason).unwrap();
+        for i in 0..3 {
+            assert_eq!(stopped.data.labels[i], "—");
+            assert!(stopped.details[i].contains("F5"));
+            assert!(stopped.data.level.bar(i, 100).is_none());
+        }
+    }
 }
 
 #[test]
