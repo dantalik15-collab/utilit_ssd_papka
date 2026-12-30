@@ -158,6 +158,9 @@ macro_rules! info {
         data
     }};
 }
+#[cfg(test)]
+#[path = "ntfs/cloud.rs"]
+mod cloud;
 #[path = "ntfs/tree.rs"]
 pub mod tree;
 #[path = "ntfs/watch.rs"]
@@ -350,6 +353,7 @@ mod tests {
             .unwrap();
         use std::os::windows::io::IntoRawHandle;
         let root = Owned(HANDLE(root.into_raw_handle()));
+        println!("LAB_SYNC fixture {:?}", cloud::check(&root));
         let bytes = measure_lab(&root).expect("native test fixture was rejected");
         let entry = lookup(&root, LAB, true).unwrap();
         let meta = open(Some(&root), LAB, true).unwrap();
