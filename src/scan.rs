@@ -7,6 +7,9 @@ pub enum Step {
     Bytes(u64),
     Enter,
     Skip,
+    HardLink,
+    ChildDenied,
+    RootDenied,
     /// Only a confirmed end of enumeration can produce a complete size.
     End,
     Limit,
@@ -17,6 +20,8 @@ pub struct Reading {
     pub size: Size,
     pub visited: u32,
     pub skipped: u32,
+    pub denied: u32,
+    pub hard_links: u32,
 }
 impl Default for Reading {
     fn default() -> Self {
@@ -24,6 +29,8 @@ impl Default for Reading {
             size: Size::Pending,
             visited: 0,
             skipped: 0,
+            denied: 0,
+            hard_links: 0,
         }
     }
 }
@@ -60,6 +67,7 @@ pub fn run<const N: usize, E>(
                             Size::Partial(bytes[index])
                         }
                     }
+                    Step::RootDenied => row.size = Size::Denied,
                     Step::Limit => row.size = Size::Limited,
                     _ if row.visited >= MAX_ENTRIES => row.size = Size::Limited,
                     _ => {
@@ -70,6 +78,14 @@ pub fn run<const N: usize, E>(
                                 bytes[index] += u128::from(n);
                             }
                             Step::Skip => row.skipped += 1,
+                            Step::HardLink => {
+                                row.hard_links += 1;
+                                row.skipped += 1;
+                            }
+                            Step::ChildDenied => {
+                                row.denied += 1;
+                                row.skipped += 1;
+                            }
                             _ => {}
                         }
                         continue;
@@ -97,7 +113,12 @@ impl<const N: usize> Cache<N> {
     pub fn save(&mut self, started: Duration, rows: [Reading; N]) {
         self.saved = rows
             .iter()
-            .all(|r| matches!(r.size, Size::Complete(_)))
+            .all(|r| {
+                matches!(r.size, Size::Complete(_))
+                    && r.skipped == 0
+                    && r.denied == 0
+                    && r.hard_links == 0
+            })
             .then_some((started, rows));
     }
     pub fn get(&mut self, now: Duration, still_valid: bool) -> Option<[Reading; N]> {

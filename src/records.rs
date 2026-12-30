@@ -30,8 +30,14 @@ impl Entry {
     }
 }
 pub fn allowed_object(attrs: u32, tag: u32, id: [u8; 16], directory: bool) -> bool {
-    const EXCLUDED: u32 = 0x200 | 0x400 | 0x800 | 0x1000 | 0x4000 | 0x40000 | 0x400000;
-    attrs & EXCLUDED == 0 && (attrs & 0x10 != 0) == directory && id != [0; 16] && tag == 0
+    // Only ordinary local metadata. Reject unknown flags, including cloud
+    // pin states, before opening the child. NORMAL is valid only on its own.
+    const BASIC: u32 = 0x1 | 0x2 | 0x4 | 0x10 | 0x20 | 0x80 | 0x100 | 0x2000;
+    attrs & !BASIC == 0
+        && (attrs & 0x80 == 0 || attrs == 0x80)
+        && (attrs & 0x10 != 0) == directory
+        && id != [0; 16]
+        && tag == 0
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -184,4 +190,19 @@ mod metadata_tests {
             assert!(!wrong.allowed(false));
         }
     }
+}
+
+#[test]
+fn only_known_local_attributes_may_pass() {
+    for flag in [
+        0x40, 0x200, 0x400, 0x800, 0x1000, 0x4000, 0x8000, 0x10000, 0x20000, 0x40000, 0x80000,
+        0x100000, 0x400000, 0x80000000,
+    ] {
+        assert!(!allowed_object(0x20 | flag, 0, [1; 16], false));
+        assert!(!allowed_object(0x10 | flag, 0, [1; 16], true));
+    }
+    assert!(allowed_object(0x2017, 0, [1; 16], true));
+    assert!(allowed_object(0x27, 0, [1; 16], false));
+    assert!(!allowed_object(0x90, 0, [1; 16], true));
+    assert!(!allowed_object(0x10, 0xa0000003, [1; 16], true));
 }

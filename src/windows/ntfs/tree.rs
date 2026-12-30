@@ -57,6 +57,7 @@ impl Frame {
                 Ok(true)
             }
             Err(e) if e.code() == ERROR_NO_MORE_FILES.to_hresult() => Ok(false),
+            Err(e) if e.code() == E_ACCESSDENIED => Err(DENIED),
             Err(_) => Err("incomplete directory listing"),
         }
     }
@@ -197,15 +198,21 @@ impl Branch {
             s.check()?;
             let current = self.stack.last().ok_or("missing parent")?;
             let parent = &current.handle;
-            let h = native_open(Request::Metadata {
+            let h = match native_open(Request::Metadata {
                 parent: Some(parent),
                 name,
                 directory,
-            })?;
+            }) {
+                Err(DENIED) => return Ok(Step::ChildDenied),
+                other => other?,
+            };
             let entry = observe(&h, entry, s.volume, directory)?;
             s.check()?;
             if directory {
-                let listing = for_listing(&h)?;
+                let listing = match for_listing(&h) {
+                    Err(DENIED) => return Ok(Step::ChildDenied),
+                    other => other?,
+                };
                 let node = match outline {
                     Some(b) => b.enter(current.node, name)?,
                     None => 0,
@@ -224,7 +231,7 @@ impl Branch {
             }
             // Hard links outside the watched tree cannot be monitored here.
             if stat.NumberOfLinks != 1 {
-                return Ok(Step::Skip);
+                return Ok(Step::HardLink);
             }
             let bytes = stat.AllocationSize as u64;
             if let Some(b) = outline {
@@ -324,12 +331,15 @@ impl<'a> Session<'a> {
             || self.check(),
             |i| {
                 if branches[i].is_none() {
-                    branches[i] = Some(Branch::start(
-                        &self.folder,
-                        i,
-                        self.volume,
-                        self.anchors[i],
-                    )?);
+                    branches[i] = Some(
+                        match Branch::start(&self.folder, i, self.volume, self.anchors[i]) {
+                            Err(DENIED) => {
+                                self.publishable()?;
+                                return Ok(Step::RootDenied);
+                            }
+                            other => other?,
+                        },
+                    );
                 }
                 let step = branches[i]
                     .as_mut()
@@ -421,7 +431,11 @@ fn scan_lab(
         };
         let text = match r.size {
             Size::Complete(n) => format!("{} ({n} B)", format_bytes(n, Language::Ru)),
-            Size::Partial(n) => format!("частично, учтено {n} Б, пропусков {}", r.skipped),
+            Size::Partial(n) => format!(
+                "частично, учтено {n} Б, пропусков {}, нет доступа {}, жёстких ссылок {}",
+                r.skipped, r.denied, r.hard_links
+            ),
+            Size::Denied => "нет доступа".into(),
             _ => String::from("лимит"),
         };
         println!("+{:?}  {}  {text}", started.elapsed(), NAMES[i]);
@@ -531,6 +545,114 @@ mod tests {
             }
             let _ = fs::remove_dir(&self.root);
         }
+    }
+
+    // All paths below are freshly created for the current test, including
+    // "Outside", which is outside the three scan roots but inside the fixture.
+    fn junction(f: &mut Fixture, replace_root: bool) {
+        use std::{ffi::OsString, os::windows::ffi::OsStringExt, process::Command};
+        use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
+        let mut buf = [0u16; 512];
+        // SAFETY: bounded UTF-16 output, never use PATH or COMSPEC.
+        let len = unsafe { GetSystemDirectoryW(Some(&mut buf)) } as usize;
+        assert!((1..buf.len()).contains(&len));
+        let cmd = PathBuf::from(OsString::from_wide(&buf[..len])).join("cmd.exe");
+        // Literal relative arguments only. No path from the environment,
+        // filesystem or the scanner is interpolated into a command line.
+        let link = if replace_root {
+            r"FolderMeterLab\FM-Codex"
+        } else {
+            r"FolderMeterLab\FM-Codex\redirect"
+        };
+        let status = Command::new(cmd)
+            .current_dir(&f.root)
+            .args(["/d", "/c", "mklink", "/J", link, "Outside"])
+            .output()
+            .unwrap();
+        assert!(status.status.success(), "junction fixture setup failed");
+        let path = f.root.join(link);
+        if !replace_root {
+            f.dirs.push(path.clone());
+        }
+        assert_eq!(
+            fs::canonicalize(&path).unwrap(),
+            fs::canonicalize(f.root.join("Outside")).unwrap()
+        );
+    }
+
+    #[test]
+    fn native_junction_is_skipped_before_open_and_never_cached() {
+        let mut f = Fixture::create("junction");
+        let outside = f.dir(&f.root.clone(), "Outside");
+        f.write(outside.join("not-in-scope.bin"), 32768);
+        let expected = f.write(f.branch(1).join("ok.bin"), 8192);
+        junction(&mut f, false);
+        let root = f.handle();
+        LINK_OPENS.set(0);
+        let (mut session, rows) = cold(&root, None, None, |_| {}).unwrap();
+        assert_eq!(
+            rows.map(|r| r.size),
+            [
+                Size::Partial(0),
+                Size::Complete(expected),
+                Size::Complete(0)
+            ]
+        );
+        assert_eq!((rows[0].visited, rows[0].skipped), (1, 1));
+        let (again, hit) = session.read(|_, _| {}).unwrap();
+        assert!(!hit);
+        assert_eq!(again, rows);
+        assert_eq!(LINK_OPENS.get(), 0);
+        println!("LAB_FS junction attempts_to_open_link=0 cached={hit}");
+    }
+
+    #[test]
+    fn native_directory_replaced_after_identification_rejects_old_and_new_scan() {
+        let mut f = Fixture::create("substitution");
+        let outside = f.dir(&f.root.clone(), "Outside");
+        f.write(outside.join("not-in-scope.bin"), 32768);
+        let root = f.handle();
+        let (mut session, _) = cold(&root, None, None, |_| {}).unwrap();
+        let first = f.branch(0);
+        let moved = f.root.join("saved");
+        fs::rename(&first, &moved).unwrap();
+        f.dirs.push(moved);
+        junction(&mut f, true);
+        // Force the stale directory record through the actual guarded open
+        // independently of the watch. The replacement cannot get a cursor.
+        assert!(Branch::start(&session.folder, 0, session.volume, session.anchors[0]).is_err());
+        assert!(
+            session
+                .read(|_, _| panic!("reused previous result"))
+                .is_err()
+        );
+        assert!(Session::start(&root, None).is_err());
+        println!("LAB_FS substituted_root stale_cursor=false cache_rejected=true");
+    }
+
+    #[test]
+    fn native_listing_with_attributes_only_is_denied_not_empty() {
+        let f = Fixture::create("rights");
+        let root = f.handle();
+        let entry = lookup(&root, LAB, true).unwrap();
+        let attributes = open(Some(&root), LAB, true).unwrap();
+        let mut frame = Frame::new(attributes, entry, 0);
+        assert_eq!(frame.refill(), Err(DENIED));
+        println!("LAB_FS attributes_only listing=denied");
+    }
+
+    #[test]
+    fn native_ordinary_file_cannot_replace_directory_for_listing() {
+        let mut f = Fixture::create("type");
+        let root = f.handle();
+        let session = Session::start(&root, None).unwrap();
+        let first = f.branch(0);
+        let moved = f.root.join("saved");
+        fs::rename(&first, &moved).unwrap();
+        f.dirs.push(moved);
+        f.write(first, 4096);
+        assert!(Branch::start(&session.folder, 0, session.volume, session.anchors[0]).is_err());
+        assert!(Session::start(&root, None).is_err());
     }
 
     #[test]

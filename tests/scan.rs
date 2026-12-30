@@ -46,7 +46,8 @@ fn skip_is_partial_limit_is_not_zero() {
         Reading {
             size: Size::Partial(50),
             visited: 4,
-            skipped: 1
+            skipped: 1,
+            ..Reading::default()
         }
     );
     assert_eq!(rows[1].size, Size::Limited);
@@ -124,4 +125,32 @@ fn cache_is_bounded_by_original_start_and_revocation_is_final() {
         }],
     );
     assert!(c.get(Duration::ZERO, true).is_none());
+}
+
+#[test]
+fn inaccessible_children_are_neither_empty_nor_cacheable() {
+    let mut steps = [Skip, ChildDenied, HardLink, End].into_iter();
+    let result = scan::run::<3, ()>(
+        || Ok(()),
+        |slot| {
+            Ok(match slot {
+                0 => steps.next().unwrap(),
+                1 => RootDenied,
+                _ => End,
+            })
+        },
+        |_, _| {},
+    )
+    .unwrap();
+    assert_eq!(
+        result.map(|r| r.size),
+        [Size::Partial(0), Size::Denied, Size::Complete(0)]
+    );
+    assert_eq!(
+        (result[0].skipped, result[0].denied, result[0].hard_links),
+        (3, 1, 1)
+    );
+    let mut cache = Cache::default();
+    cache.save(Duration::ZERO, result);
+    assert!(cache.get(Duration::ZERO, true).is_none());
 }

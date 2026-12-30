@@ -16,6 +16,7 @@ const _: () = {
     assert!(std::mem::offset_of!(FILE_ID_EXTD_DIR_INFO, FileAttributes) == records::ATTR);
     assert!(std::mem::offset_of!(FILE_ID_EXTD_DIR_INFO, FileId) == records::ID);
 };
+const DENIED: &str = "access denied";
 const LAB: &str = "FolderMeterLab";
 const SAMPLE: &str = "sample.bin";
 
@@ -31,6 +32,9 @@ fn open(parent: Option<&Owned>, name: &str, directory: bool) -> Check<Owned> {
     })
 }
 
+#[cfg(test)]
+thread_local! {static LINK_OPENS:std::cell::Cell<u32>=const{std::cell::Cell::new(0)};}
+
 enum Request<'a> {
     Metadata {
         parent: Option<&'a Owned>,
@@ -42,6 +46,12 @@ enum Request<'a> {
 }
 
 fn native_open(request: Request<'_>) -> Check<Owned> {
+    #[cfg(test)]
+    if let Request::Metadata { name, .. } = &request
+        && name.iter().copied().eq("redirect".encode_utf16())
+    {
+        LINK_OPENS.set(LINK_OPENS.get() + 1);
+    }
     let asynchronous = matches!(request, Request::Watch(_));
     let base = FILE_READ_ATTRIBUTES | SYNCHRONIZE;
     let (parent, name, directory, access) = match request {
@@ -110,6 +120,9 @@ fn native_open(request: Request<'_>) -> Check<Owned> {
             0,
         )
     };
+    if code == STATUS_ACCESS_DENIED {
+        return Err(DENIED);
+    }
     if code.0 != 0 {
         eprintln!(
             "dir={directory} access={:#x} flags={:#x} NTSTATUS={:#010x}",
@@ -135,7 +148,13 @@ macro_rules! info {
         unsafe {
             GetFileInformationByHandleEx(h, $class, (&raw mut data).cast(), size_of::<$ty>() as u32)
         }
-        .map_err(|_| stringify!($class))?;
+        .map_err(|e| {
+            if e.code() == E_ACCESSDENIED {
+                DENIED
+            } else {
+                stringify!($class)
+            }
+        })?;
         data
     }};
 }
@@ -199,7 +218,13 @@ fn lookup(parent: &Owned, name: &str, dir: bool) -> Check<Entry> {
                 page.0.len() as u32,
             )
         }
-        .map_err(|_| "entry missing or enumeration failed")?;
+        .map_err(|e| {
+            if e.code() == E_ACCESSDENIED {
+                DENIED
+            } else {
+                "entry missing or enumeration failed"
+            }
+        })?;
         if let Some(e) = records::find(&page.0, &expected).map_err(|_| "invalid directory data")? {
             if !e.allowed(dir) {
                 return Err("excluded before open");
