@@ -4,6 +4,7 @@ use folder_meter::{Language, Level, Size, format_bytes};
 use folder_meter::{
     binding::NAMES,
     progress::{Job, Preview, Scan, Update},
+    scan::Reading,
 };
 use std::{
     cell::{Cell, RefCell},
@@ -63,6 +64,104 @@ impl Prepared {
         Some(Self { level, labels })
     }
 }
+// A terminal notice contains no browsable tree or file names. Even the
+// partial byte count is shown only in details with an explicit qualifier.
+struct Notice {
+    heading: String,
+    data: Prepared,
+    details: [String; 3],
+    hint: &'static str,
+}
+
+impl Notice {
+    fn summary(rows: [Reading; 3]) -> Option<Self> {
+        let mut level = Level::try_new(1, 3, 1024)?;
+        let mut labels = Vec::with_capacity(3);
+        for (i, r) in rows.iter().enumerate() {
+            if !level.accept(level.ticket(i)?, r.size) {
+                return None;
+            }
+            labels.push(match r.size {
+                Size::Complete(n) => format_bytes(n, Language::Ru),
+                Size::Partial(_) => "Частично".into(),
+                Size::Denied => "Нет доступа".into(),
+                Size::Limited => "Лимит".into(),
+                _ => return None,
+            });
+        }
+        let scaled = (0..3).any(|i| level.bar(i, 112).is_some());
+        let details = rows.map(|r| match r.size {
+            Size::Complete(n) => format!("Полностью измерено   ·   {n} Б"),
+            Size::Partial(n) => {
+                let other = r
+                    .skipped
+                    .saturating_sub(r.denied)
+                    .saturating_sub(r.hard_links);
+                let mut line = if n == 0 {
+                    "Частично".into()
+                } else {
+                    format!("Учтено {}", format_bytes(n, Language::Ru))
+                };
+                if r.denied != 0 {
+                    line.push_str(&format!("  ·  Нет доступа {}", r.denied));
+                }
+                if r.hard_links != 0 {
+                    line.push_str(&format!("  ·  Жёсткие ссылки {}", r.hard_links));
+                }
+                if other != 0 {
+                    line.push_str(&format!("  ·  Исключено {}", other));
+                }
+                line
+            }
+            Size::Denied => "Нет доступа к содержимому папки".into(),
+            _ => "Достигнут предел глубины или числа записей".into(),
+        });
+        let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+        Some(Self {
+            heading: format!(
+                "НЕПОЛНЫЙ СНИМОК  ·  {:02}:{:02}:{:02}",
+                t.wHour, t.wMinute, t.wSecond
+            ),
+            data: Prepared { level, labels },
+            details,
+            hint: if scaled {
+                "≈ Доли среди полностью измеренных папок   ·   ↑ ↓   ·   F5 повторить"
+            } else {
+                "Сравнение недоступно   ·   ↑ ↓ подробности   ·   F5 повторить"
+            },
+        })
+    }
+    fn stopped(reason: &str) -> Option<Self> {
+        let message = match reason {
+            "access denied" => "Нет доступа. Проверьте права на тестовый каталог.",
+            "frequent tree changes" => "Частые изменения. Дождитесь окончания записи.",
+            "drive changed" | "lab replaced" | "tree changed" => {
+                "Изменился диск или состав папок. Данные отозваны."
+            }
+            "excluded before open" | "unsupported attributes" => {
+                "Путь содержит ссылку или неподдерживаемый объект."
+            }
+            "snapshot folder limit" | "lab deadline" => {
+                "Превышен лимит числа папок или времени измерения."
+            }
+            _ => "Снимок отменён. Проверьте тестовый набор и сообщение в консоли.",
+        };
+        let mut level = Level::try_new(1, 3, 1024)?;
+        for i in 0..3 {
+            level.accept(level.ticket(i)?, Size::Failed);
+        }
+        Some(Self {
+            heading: "СНИМОК ОТМЕНЁН".into(),
+            data: Prepared {
+                level,
+                labels: vec!["—".into(); 3],
+            },
+            details: std::array::from_fn(|_| message.into()),
+            hint: "F5 повторить   ·   Alt+F4 закрыть",
+        })
+    }
+}
+
 struct Report {
     snapshot: Snapshot,
     levels: Vec<Prepared>,
@@ -156,6 +255,7 @@ impl Report {
 }
 thread_local! {
     static REPORT:RefCell<Option<Rc<Report>>>=const {RefCell::new(None)};
+    static NOTICE:RefCell<Option<Rc<Notice>>>=const {RefCell::new(None)};
     static PREVIEW:Cell<Preview>=Cell::default();
     static STATE:Cell<View>=Cell::default();
     static EXAMPLES:[Option<Prepared>;4]=[&ROOT,&SUB[0],&SUB[1],&SUB[2]].map(|rows|Prepared::new(rows.iter().map(|r|r.1)));
@@ -249,7 +349,11 @@ impl Canvas {
     fn draw(&self, bounds: RECT, v: View) {
         if v.report {
             let report = REPORT.with_borrow(Clone::clone);
-            let level = report.as_ref().map(|r| &r.levels[v.folder.unwrap_or(0)]);
+            let notice = NOTICE.with_borrow(Clone::clone);
+            let level = report
+                .as_ref()
+                .map(|r| &r.levels[v.folder.unwrap_or(0)])
+                .or_else(|| notice.as_ref().map(|n| &n.data));
             self.table(bounds, v, level, report.as_deref());
         } else {
             EXAMPLES.with(|sets| {
@@ -260,6 +364,7 @@ impl Canvas {
         }
     }
     fn table(&self, bounds: RECT, v: View, data: Option<&Prepared>, report: Option<&Report>) {
+        let notice = NOTICE.with_borrow(Clone::clone);
         let (bg, fg, muted, line, selected, track, fill) = if v.light {
             (
                 0xffffff, 0x231f23, 0x645d62, 0xeee9eb, 0xf9f3f5, 0xf0dfe3, 0x993f55,
@@ -283,7 +388,9 @@ impl Canvas {
             rect(310, 16, 262, 40),
             report.map_or(
                 if v.report {
-                    "ПРЕДВАРИТЕЛЬНО"
+                    notice
+                        .as_ref()
+                        .map_or("ПРЕДВАРИТЕЛЬНО", |n| n.heading.as_str())
                 } else {
                     "ДЕМОНСТРАЦИЯ  /  01"
                 },
@@ -352,6 +459,7 @@ impl Canvas {
                     Size::Complete(n) => format_bytes(n, Language::Ru),
                     Size::Partial(_) => "Пропуски".into(),
                     Size::Limited => "Лимит".into(),
+                    Size::Denied => "Нет доступа".into(),
                     _ => "Подсчёт…".into(),
                 };
                 self.text(rect(354, y, 218, 46), &label, muted, 16, true);
@@ -359,17 +467,28 @@ impl Canvas {
             };
             let mut r = rect(352, y + 20, 112, 6);
             r.right = r.left + width as i32;
-            self.block(r, 3, track);
             if let Some(bar) = data.level.bar(slot, width) {
+                if bar.approximate {
+                    self.text(rect(323, y, 26, 46), "≈", muted, 17, true);
+                }
+                self.block(r, 3, track);
                 r.right = r.left + bar.pixels as i32;
                 self.block(r, 3, fill);
             }
-            self.text(rect(472, y, 100, 46), &data.labels[slot], fg, 16, true);
+            let label_rect = if matches!(data.level.size(slot), Some(Size::Complete(_))) {
+                rect(472, y, 100, 46)
+            } else {
+                rect(352, y, 220, 46)
+            };
+            self.text(label_rect, &data.labels[slot], fg, 16, true);
         }
         self.block(rect(28, 258, 544, 1), 0, line);
         let details = rect(28, 269, 544, 28);
         let hint = rect(28, 296, 544, 26);
-        if data.is_none() {
+        if let Some(n) = notice {
+            self.text(details, &n.details[v.row], muted, 14, false);
+            self.text(hint, n.hint, muted, 14, false);
+        } else if data.is_none() {
             let preview = PREVIEW.get();
             let info = if preview.attempt > 1 {
                 "Дерево изменилось. Повторная проверка…"
@@ -506,6 +625,7 @@ unsafe extern "system" fn procedure(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> 
             if (104..248).contains(&y) {
                 let row = v.row / PAGE * PAGE + ((y - 104) / 48) as usize;
                 if v.report
+                    && !NOTICE.with_borrow(Option::is_some)
                     && !REPORT
                         .with_borrow(|r| r.as_ref().is_some_and(|r| r.child(v, row).is_some()))
                 {
@@ -531,6 +651,12 @@ unsafe extern "system" fn procedure(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> 
         REPORT.with_borrow(|r| {
             if let Some(r) = r.as_ref() {
                 r.input(&mut v, key);
+            } else if NOTICE.with_borrow(Option::is_some) {
+                match key {
+                    38 => v.row = v.row.saturating_sub(1),
+                    40 => v.row = (v.row + 1).min(2),
+                    _ => {}
+                }
             }
         });
     } else {
@@ -603,6 +729,7 @@ impl Active {
 
 fn reset_view() {
     REPORT.with_borrow_mut(|r| *r = None);
+    NOTICE.with_borrow_mut(|n| *n = None);
     PREVIEW.set(Preview::default());
     STATE.set(View {
         report: true,
@@ -674,6 +801,23 @@ fn message_loop(h: HWND, report: Option<Scan>) -> Result<()> {
                         let next = Report::new(snapshot)
                             .ok_or_else(|| windows::core::Error::from_hresult(E_OUTOFMEMORY))?;
                         REPORT.with_borrow_mut(|r| *r = Some(Rc::new(next)));
+                        active = None;
+                        let _ = InvalidateRect(Some(h), None, false);
+                    }
+                    Ok(update @ (Update::Summary(_) | Update::Stopped(_))) => {
+                        // A completed worker can be retried manually. A timeout
+                        // or broken channel below must instead end this process.
+                        reset_view();
+                        let notice = match update {
+                            Update::Summary(rows) => Notice::summary(rows),
+                            Update::Stopped(reason) => {
+                                eprintln!("STOP: {reason}");
+                                Notice::stopped(reason)
+                            }
+                            _ => None,
+                        }
+                        .ok_or_else(|| windows::core::Error::from_hresult(E_FAIL))?;
+                        NOTICE.with_borrow_mut(|n| *n = Some(Rc::new(notice)));
                         active = None;
                         let _ = InvalidateRect(Some(h), None, false);
                     }

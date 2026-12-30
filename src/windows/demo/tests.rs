@@ -73,7 +73,7 @@ fn native_report_worker_wakes_window_and_refresh_clears_all_old_state() {
         for i in [2, 0, 1] {
             emit(Some((i, rows[i])));
         }
-        Builder::lab().finish(rows)
+        Builder::lab().finish_report(rows)
     })
     .unwrap();
     let snapshot = loop {
@@ -194,7 +194,7 @@ fn native_cancel_while_worker_is_blocked() {
     static CANCELLED: AtomicBool = AtomicBool::new(false);
     fn stalled(
         _: &mut dyn FnMut(folder_meter::progress::Change),
-    ) -> folder_meter::binding::Check<Snapshot> {
+    ) -> folder_meter::binding::Check<folder_meter::snapshot::Outcome> {
         let start = Instant::now();
         while !CANCELLED.load(Ordering::Acquire) && start.elapsed() < Duration::from_secs(3) {
             std::thread::sleep(Duration::from_millis(5));
@@ -225,4 +225,33 @@ fn native_cancel_while_worker_is_blocked() {
         result.unwrap();
         assert!(!IsWindow(Some(h)).as_bool());
     }
+}
+
+#[test]
+fn summary_never_turns_skips_into_zero_or_full_width() {
+    let mut rows = complete([0, 8192, 2048]);
+    rows[0] = Reading {
+        size: Size::Partial(0),
+        skipped: 3,
+        visited: 3,
+        denied: 1,
+        hard_links: 1,
+    };
+    let n = Notice::summary(rows).unwrap();
+    assert_eq!(n.data.labels[0], "Частично");
+    assert!(!n.details[0].contains("0 Б"));
+    assert!(n.details[0].contains("Нет доступа 1"));
+    assert!(n.details[0].contains("Жёсткие ссылки 1"));
+    assert!(n.details[0].contains("Исключено 1"));
+    assert!(n.data.level.bar(0, 100).is_none());
+    let bar = n.data.level.bar(1, 100).unwrap();
+    assert!(bar.approximate);
+    assert_eq!(bar.pixels, 80);
+    rows[2].size = Size::Denied;
+    let n = Notice::summary(rows).unwrap();
+    assert_eq!(n.data.labels[2], "Нет доступа");
+    assert!(n.data.level.bar(1, 100).is_none());
+    let failed = Notice::stopped("access denied").unwrap();
+    assert!(failed.data.labels.iter().all(|label| label == "—"));
+    assert!(failed.details[0].contains("Нет доступа"));
 }

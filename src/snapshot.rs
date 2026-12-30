@@ -46,6 +46,13 @@ impl Folder {
 }
 
 pub struct Snapshot(Vec<Folder>);
+
+/// Only a full report carries navigable folders. An incomplete scan
+/// releases all descendant names and exposes just the three root readings.
+pub enum Outcome {
+    Full(Snapshot),
+    Summary([Reading; 3]),
+}
 impl Snapshot {
     pub fn folders(&self) -> &[Folder] {
         &self.0
@@ -98,7 +105,14 @@ impl Builder {
 
     /// One reverse pass, without recursion or a second disk read. Cross-check
     /// the independent branch sums before exposing any row to the UI.
-    pub fn finish(mut self, rows: [Reading; 3]) -> Check<Snapshot> {
+    pub fn finish(self, rows: [Reading; 3]) -> Check<Snapshot> {
+        match self.finish_report(rows)? {
+            Outcome::Full(tree) => Ok(tree),
+            Outcome::Summary(_) => Err("incomplete snapshot"),
+        }
+    }
+
+    pub fn finish_report(mut self, rows: [Reading; 3]) -> Check<Outcome> {
         for id in (1..self.0.len()).rev() {
             let node = &mut self.0[id];
             node.total = node
@@ -112,11 +126,25 @@ impl Builder {
                 .checked_add(total)
                 .ok_or("snapshot overflow")?;
         }
+        let mut complete = true;
         for (i, r) in rows.iter().enumerate() {
-            if r.skipped != 0 || r.size != Size::Complete(self.0[i + 1].total) {
-                return Err("incomplete or inconsistent snapshot");
+            let sum = self.0[i + 1].total;
+            if r.denied > r.skipped || r.hard_links > r.skipped - r.denied || r.skipped > r.visited
+            {
+                return Err("invalid skip counts");
+            }
+            match r.size {
+                Size::Complete(n) if n == sum && r.skipped == 0 => {}
+                Size::Partial(n) if n == sum && r.skipped > 0 => complete = false,
+                Size::Denied if r.visited == 0 && sum == 0 => complete = false,
+                Size::Limited => complete = false,
+                _ => return Err("inconsistent snapshot"),
             }
         }
-        Ok(Snapshot(self.0))
+        Ok(if complete {
+            Outcome::Full(Snapshot(self.0))
+        } else {
+            Outcome::Summary(rows)
+        })
     }
 }

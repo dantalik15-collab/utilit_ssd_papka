@@ -5,7 +5,7 @@ use folder_meter::{
     binding::NAMES,
     format_bytes,
     scan::{self, Cache, Reading, Step},
-    snapshot::{Builder, Snapshot},
+    snapshot::{Builder, Outcome},
 };
 use std::time::{Duration, Instant};
 use windows::Win32::System::Threading::{
@@ -407,10 +407,10 @@ fn cold<'a>(
 pub fn measure() -> Check<()> {
     scan_lab(None, &mut |_| {}).map(|_| ())
 }
-pub fn report(emit: &mut dyn FnMut(folder_meter::progress::Change)) -> Check<Snapshot> {
+pub fn report(emit: &mut dyn FnMut(folder_meter::progress::Change)) -> Check<Outcome> {
     let mut b = Builder::lab();
     let rows = scan_lab(Some(&mut b), emit)?;
-    b.finish(rows)
+    b.finish_report(rows)
 }
 fn scan_lab(
     outline: Option<&mut Builder>,
@@ -549,14 +549,17 @@ mod tests {
 
     // All paths below are freshly created for the current test, including
     // "Outside", which is outside the three scan roots but inside the fixture.
-    fn junction(f: &mut Fixture, replace_root: bool) {
-        use std::{ffi::OsString, os::windows::ffi::OsStringExt, process::Command};
+    fn system_tool(name: &str) -> std::process::Command {
+        use std::{ffi::OsString, os::windows::ffi::OsStringExt};
         use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
         let mut buf = [0u16; 512];
         // SAFETY: bounded UTF-16 output, never use PATH or COMSPEC.
         let len = unsafe { GetSystemDirectoryW(Some(&mut buf)) } as usize;
         assert!((1..buf.len()).contains(&len));
-        let cmd = PathBuf::from(OsString::from_wide(&buf[..len])).join("cmd.exe");
+        let folder = PathBuf::from(OsString::from_wide(&buf[..len]));
+        std::process::Command::new(folder.join(name))
+    }
+    fn junction(f: &mut Fixture, replace_root: bool) {
         // Literal relative arguments only. No path from the environment,
         // filesystem or the scanner is interpolated into a command line.
         let link = if replace_root {
@@ -564,7 +567,7 @@ mod tests {
         } else {
             r"FolderMeterLab\FM-Codex\redirect"
         };
-        let status = Command::new(cmd)
+        let status = system_tool("cmd.exe")
             .current_dir(&f.root)
             .args(["/d", "/c", "mklink", "/J", link, "Outside"])
             .output()
@@ -639,6 +642,47 @@ mod tests {
         let mut frame = Frame::new(attributes, entry, 0);
         assert_eq!(frame.refill(), Err(DENIED));
         println!("LAB_FS attributes_only listing=denied");
+    }
+
+    #[test]
+    fn native_acl_only_excludes_affected_branches() {
+        let mut f = Fixture::create("denied");
+        let a = f.branch(0);
+        f.dir(&a, "restricted");
+        let bytes = f.write(a.join("visible.txt"), 8192);
+        // Only on freshly-created empty test directories. Deny LIST_DIRECTORY
+        // without inheritance. Leave metadata, deletion and parent ACLs alone.
+        for path in [
+            r"FolderMeterLab\FM-Codex\restricted",
+            r"FolderMeterLab\FM-Dis",
+        ] {
+            let result = system_tool("icacls.exe")
+                .current_dir(&f.root)
+                .args([path, "/deny", "*S-1-1-0:(RD)", "/L"])
+                .output()
+                .unwrap();
+            assert!(result.status.success(), "failed to prepare ACL fixture");
+        }
+        let root = f.handle();
+        let mut builder = Builder::lab();
+        let (mut session, rows) = cold(&root, None, Some(&mut builder), |_| {}).unwrap();
+        assert_eq!(
+            rows.map(|r| r.size),
+            [Size::Partial(bytes), Size::Denied, Size::Complete(0)]
+        );
+        assert_eq!((rows[0].denied, rows[0].skipped), (1, 1));
+        assert!(matches!(
+            builder.finish_report(rows),
+            Ok(Outcome::Summary(_))
+        ));
+        let (_, hit) = session.read(|_, _| {}).unwrap();
+        assert!(!hit);
+        println!("LAB_FS acl child=partial root=denied empty=zero cached={hit}");
+        drop(session);
+        drop(root);
+        let path = f.root.clone();
+        drop(f);
+        assert!(!path.try_exists().unwrap(), "fixture cleanup");
     }
 
     #[test]
@@ -771,7 +815,7 @@ mod tests {
                 let (_session, rows) = cold(&root, None, Some(&mut builder), emit)?;
                 let snapshot = builder.finish(rows)?;
                 assert_eq!(snapshot.folders()[1].total(), expected);
-                Ok(snapshot)
+                Ok(Outcome::Full(snapshot))
             },
             move || {
                 let _ = wake.send(());

@@ -1,13 +1,18 @@
 //! A single report request. Each refresh has a private, bounded channel.
 //! Draining the queue before paint coalesces updates and skips revoked rows.
-use crate::{Size, binding::Check, scan::Reading, snapshot::Snapshot};
+use crate::{
+    Size,
+    binding::Check,
+    scan::Reading,
+    snapshot::{Outcome, Snapshot},
+};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 pub const ATTEMPTS: usize = 3;
 pub const TIMEOUT: Duration = Duration::from_secs(15);
 pub type Change = Option<(usize, Reading)>;
-pub type Scan = fn(&mut dyn FnMut(Change)) -> Check<Snapshot>;
+pub type Scan = fn(&mut dyn FnMut(Change)) -> Check<Outcome>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Preview {
@@ -50,12 +55,14 @@ impl Preview {
 
 enum Event {
     Change(Change),
-    Done(Check<Snapshot>),
+    Done(Check<Outcome>),
 }
 pub enum Update {
     Idle,
     Waiting(Preview),
     Ready(Snapshot),
+    Summary([Reading; 3]),
+    Stopped(&'static str),
 }
 pub struct Job {
     incoming: Receiver<Event>,
@@ -87,7 +94,7 @@ impl Job {
     pub fn remaining(&self) -> Duration {
         TIMEOUT.saturating_sub(self.started.elapsed())
     }
-    /// Discard this job after Ready or Err. A stale response never revives it.
+    /// Only Idle and Waiting allow another poll. Discard terminal jobs.
     pub fn poll(&mut self) -> Check<Update> {
         let mut changed = false;
         loop {
@@ -100,11 +107,16 @@ impl Job {
                     changed = true;
                 }
                 Ok(Event::Done(result)) => {
-                    let snapshot = result?;
-                    if !self.preview.matches(&snapshot) {
-                        return Err("progress mismatch");
-                    }
-                    return Ok(Update::Ready(snapshot));
+                    return match result {
+                        Ok(Outcome::Full(snapshot)) if self.preview.matches(&snapshot) => {
+                            Ok(Update::Ready(snapshot))
+                        }
+                        Ok(Outcome::Summary(rows)) if self.preview.rows == rows.map(|r| r.size) => {
+                            Ok(Update::Summary(rows))
+                        }
+                        Ok(_) => Err("progress mismatch"),
+                        Err(reason) => Ok(Update::Stopped(reason)),
+                    };
                 }
                 Err(TryRecvError::Empty) => {
                     return Ok(if changed {
@@ -170,7 +182,7 @@ mod tests {
         for i in 0..3 {
             send.send(Event::Change(Some((i, complete(77))))).unwrap();
         }
-        send.send(Event::Done(Builder::lab().finish([complete(0); 3])))
+        send.send(Event::Done(Builder::lab().finish_report([complete(0); 3])))
             .unwrap();
         assert!(matches!(job.poll(), Err("progress mismatch")));
     }
@@ -197,7 +209,7 @@ mod tests {
                         emit(None);
                     }
                 }
-                Builder::lab().finish([complete(0); 3])
+                Builder::lab().finish_report([complete(0); 3])
             },
             move || {
                 let _ = done.send(());
@@ -208,5 +220,40 @@ mod tests {
             wake.recv_timeout(Duration::from_secs(3)).unwrap();
         }
         assert!(matches!(job.poll(), Ok(Update::Ready(_))));
+    }
+
+    #[test]
+    fn stopped_job_revokes_every_preview() {
+        let (send, mut job) = fixture();
+        send.send(Event::Change(Some((1, complete(700))))).unwrap();
+        send.send(Event::Done(Err("access denied"))).unwrap();
+        assert!(matches!(job.poll(), Ok(Update::Stopped("access denied"))));
+    }
+    #[test]
+    fn summary_must_match_last_pass_and_never_opens_a_tree() {
+        let mut rows = [complete(0); 3];
+        rows[0] = Reading {
+            size: Size::Partial(0),
+            visited: 1,
+            skipped: 1,
+            ..Reading::default()
+        };
+        for mismatch in [true, false] {
+            let (send, mut job) = fixture();
+            for (i, r) in rows.iter().enumerate() {
+                send.send(Event::Change(Some((
+                    i,
+                    if mismatch { complete(0) } else { *r },
+                ))))
+                .unwrap();
+            }
+            send.send(Event::Done(Builder::lab().finish_report(rows)))
+                .unwrap();
+            if mismatch {
+                assert!(job.poll().is_err());
+            } else {
+                assert!(matches!(job.poll(), Ok(Update::Summary(_))));
+            }
+        }
     }
 }

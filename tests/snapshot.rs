@@ -68,3 +68,29 @@ fn bounded_names_and_membership() {
     let snapshot = b.finish(rows(0, 0)).unwrap();
     assert_eq!(snapshot.folders().len(), MAX_FOLDERS + 1);
 }
+
+#[test]
+fn summary_validates_local_sums_even_when_another_root_is_denied() {
+    use folder_meter::snapshot::Outcome;
+    let mut r = rows(0, 0);
+    r[0] = Reading {
+        size: Size::Partial(0),
+        visited: 2,
+        skipped: 2,
+        denied: 1,
+        hard_links: 1,
+    };
+    r[1].size = Size::Denied;
+    assert!(matches!(
+        Builder::lab().finish_report(r),
+        Ok(Outcome::Summary(_))
+    ));
+    r[0].size = Size::Partial(25);
+    assert!(Builder::lab().finish_report(r).is_err());
+    r[0].size = Size::Partial(0);
+    r[2].size = Size::Complete(1);
+    assert!(Builder::lab().finish_report(r).is_err());
+    r[2].size = Size::Complete(0);
+    r[0].denied = u32::MAX;
+    assert!(Builder::lab().finish_report(r).is_err());
+}
