@@ -37,12 +37,28 @@ impl Default for Reading {
 
 pub const MAX_ENTRIES: u32 = 10_000;
 pub const MAX_DEPTH: usize = 24;
-const FIRST: u32 = 128;
-const LATER: u32 = 1024;
+
+/// Only the lab comparison uses the previous schedule. Both use the same
+/// cursors, limits and mandatory end-of-directory check.
+#[derive(Clone, Copy, Debug, Default)]
+pub enum Schedule {
+    Baseline,
+    #[default]
+    ShortStart,
+}
 
 /// Each callback advances an independent directory cursor by at most one entry.
 /// Revocation aborts the whole batch. A local limit cannot publish a false sum.
 pub fn run<const N: usize, E>(
+    valid: impl FnMut() -> Result<(), E>,
+    advance: impl FnMut(usize) -> Result<Step, E>,
+    ready: impl FnMut(usize, Reading),
+) -> Result<[Reading; N], E> {
+    run_with(Schedule::default(), valid, advance, ready)
+}
+
+pub fn run_with<const N: usize, E>(
+    schedule: Schedule,
     mut valid: impl FnMut() -> Result<(), E>,
     mut advance: impl FnMut(usize) -> Result<Step, E>,
     mut ready: impl FnMut(usize, Reading),
@@ -50,8 +66,15 @@ pub fn run<const N: usize, E>(
     let mut rows = [Reading::default(); N];
     let mut bytes = [0u128; N];
     let mut remaining = N;
-    let mut quantum = FIRST;
+    // Give small siblings an earlier turn without pushing medium ones
+    // behind a 1024-entry slice. This changes neither the page nor its cursor.
+    let initial: &[u32] = match schedule {
+        Schedule::Baseline => &[128],
+        Schedule::ShortStart => &[32, 96],
+    };
+    let mut turns = initial.iter();
     while remaining > 0 {
+        let quantum = turns.next().copied().unwrap_or(1024);
         for (index, row) in rows.iter_mut().enumerate() {
             if row.size != Size::Pending {
                 continue;
@@ -97,7 +120,6 @@ pub fn run<const N: usize, E>(
                 break;
             }
         }
-        quantum = LATER;
     }
     valid()?;
     Ok(rows)

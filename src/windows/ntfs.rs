@@ -33,7 +33,10 @@ fn open(parent: Option<&Owned>, name: &str, directory: bool) -> Check<Owned> {
 }
 
 #[cfg(test)]
-thread_local! {static EXCLUDED_OPENS:std::cell::Cell<u32>=const{std::cell::Cell::new(0)};}
+thread_local! {
+    static EXCLUDED_OPENS: std::cell::Cell<u32> = const {std::cell::Cell::new(0)};
+    static ITEM_OPENS: std::cell::Cell<u32> = const {std::cell::Cell::new(0)};
+}
 
 enum Request<'a> {
     Metadata {
@@ -51,6 +54,13 @@ fn native_open(request: Request<'_>) -> Check<Owned> {
         && name.iter().copied().eq("redirect".encode_utf16())
     {
         EXCLUDED_OPENS.set(EXCLUDED_OPENS.get() + 1);
+    }
+    #[cfg(test)]
+    if let Request::Metadata { name, .. } = &request
+        && name.starts_with(&[105, 116, 101, 109, 45])
+    // item-
+    {
+        ITEM_OPENS.set(ITEM_OPENS.get() + 1);
     }
     let asynchronous = matches!(request, Request::Watch(_));
     let base = FILE_READ_ATTRIBUTES | SYNCHRONIZE;

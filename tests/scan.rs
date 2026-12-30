@@ -154,3 +154,95 @@ fn inaccessible_children_are_neither_empty_nor_cacheable() {
     cache.save(Duration::ZERO, result);
     assert!(cache.get(Duration::ZERO, true).is_none());
 }
+
+#[test]
+fn short_start_helps_small_siblings_without_stranding_medium_ones() {
+    fn measure(plan: scan::Schedule, second: u32) -> (Vec<(usize, u32)>, [Reading; 3]) {
+        let mut left = [4000, second, 0];
+        let work = Cell::new(0);
+        let mut order = Vec::new();
+        let rows = scan::run_with::<3, ()>(
+            plan,
+            || Ok(()),
+            |i| {
+                if left[i] == 0 {
+                    return Ok(End);
+                }
+                left[i] -= 1;
+                work.set(work.get() + 1);
+                Ok(Bytes(4096))
+            },
+            |i, _| order.push((i, work.get())),
+        )
+        .unwrap();
+        (order, rows)
+    }
+    let (old, expected) = measure(scan::Schedule::Baseline, 16);
+    let (new, actual) = measure(scan::Schedule::default(), 16);
+    assert_eq!(old, [(1, 144), (2, 144), (0, 4016)]);
+    assert_eq!(new, [(1, 48), (2, 48), (0, 4016)]);
+    assert_eq!(expected, actual);
+    let (new, _) = measure(scan::Schedule::default(), 60);
+    assert_eq!(new, [(2, 64), (1, 188), (0, 4060)]);
+}
+
+#[test]
+fn suspended_scans_require_explicit_end_at_every_turn_boundary() {
+    for n in [
+        0u32, 1, 16, 31, 32, 33, 96, 127, 128, 129, 1151, 1152, 1153, 10_000,
+    ] {
+        let mut visits = [0; 3];
+        let ends = Cell::new([false; 3]);
+        let mut calls = 0;
+        let sizes = [n, n.saturating_sub(1), (n + 1).min(scan::MAX_ENTRIES)];
+        let rows = scan::run::<3, ()>(
+            || Ok(()),
+            |i| {
+                assert!(!ends.get()[i]);
+                if visits[i] == sizes[i] {
+                    let mut done = ends.get();
+                    done[i] = true;
+                    ends.set(done);
+                    return Ok(End);
+                }
+                visits[i] += 1;
+                Ok(Bytes(u64::from(visits[i])))
+            },
+            |i, _| {
+                assert!(ends.get()[i]);
+                calls += 1;
+            },
+        )
+        .unwrap();
+        assert_eq!(calls, 3);
+        assert_eq!(visits, sizes);
+        for (row, size) in rows.into_iter().zip(sizes) {
+            assert_eq!(row.visited, size);
+            let n = u128::from(size);
+            assert_eq!(row.size, Size::Complete(n * (n + 1) / 2));
+        }
+    }
+}
+
+#[test]
+fn cancellation_between_siblings_prevents_resuming_a_partial_branch() {
+    let cancelled = Cell::new(false);
+    let mut processed = 0;
+    let result = scan::run::<3, _>(
+        || if cancelled.get() { Err("stop") } else { Ok(()) },
+        |i| match i {
+            0 => {
+                processed += 1;
+                Ok(Bytes(1))
+            }
+            1 => Ok(End),
+            _ => panic!("continued after cancellation"),
+        },
+        |i, _| {
+            assert_eq!(i, 1);
+            cancelled.set(true)
+        },
+    );
+    assert_eq!(result, Err("stop"));
+    assert_eq!(processed, 32);
+}

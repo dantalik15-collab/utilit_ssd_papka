@@ -4,7 +4,7 @@ use folder_meter::{
     Language, Size,
     binding::NAMES,
     format_bytes,
-    scan::{self, Cache, Reading, Step},
+    scan::{self, Cache, Reading, Schedule, Step},
     snapshot::{Builder, Outcome},
 };
 use std::time::{Duration, Instant};
@@ -141,6 +141,14 @@ impl Branch {
         })
     }
 
+    fn revalidate(&self, s: &Session<'_>) -> Check<()> {
+        s.boundary()?;
+        for ancestor in &self.stack {
+            ancestor.validate(s.volume)?;
+        }
+        Ok(())
+    }
+
     fn advance(&mut self, s: &Session<'_>, outline: Option<&mut Builder>) -> Check<Step> {
         let mut name_buf = [0u16; 255];
         loop {
@@ -151,10 +159,7 @@ impl Branch {
             if frame.offset == frame.page.0.len() {
                 // Keep lookup() off the active cursor. Rewinding an ancestor's
                 // enumerator here would count entries twice.
-                s.boundary()?;
-                for ancestor in &self.stack {
-                    ancestor.validate(s.volume)?;
-                }
+                self.revalidate(s)?;
                 let frame = self.stack.last_mut().ok_or("lost cursor")?;
                 if !frame.refill()? {
                     frame.validate(s.volume)?;
@@ -307,10 +312,11 @@ impl<'a> Session<'a> {
         self.check()
     }
     fn read(&mut self, ready: impl FnMut(usize, Reading)) -> Check<([Reading; 3], bool)> {
-        self.read_into(ready, None)
+        self.read_into(Schedule::default(), ready, None)
     }
     fn read_into(
         &mut self,
+        schedule: Schedule,
         ready: impl FnMut(usize, Reading),
         mut outline: Option<&mut Builder>,
     ) -> Check<([Reading; 3], bool)> {
@@ -325,11 +331,28 @@ impl<'a> Session<'a> {
             self.cache = Some(cache);
             return Ok((rows, true));
         }
-        let mut branches = [None, None, None];
-        let rows = scan::run(
+        let mut branches: [Option<Branch>; 3] = [None, None, None];
+        let mut previous = None;
+        let rows = scan::run_with(
+            schedule,
             || self.check(),
             |i| {
-                if branches[i].is_none() {
+                let switched = previous.replace(i) != Some(i);
+                if let Some(branch) = &branches[i] {
+                    // A suspended cursor can still have unused entries on its
+                    // page. Revalidate before consuming any of those names.
+                    if switched
+                        && branch
+                            .stack
+                            .last()
+                            .is_some_and(|f| f.offset < f.page.0.len())
+                    {
+                        branch.revalidate(self)?;
+                    }
+                } else {
+                    if let Some(expected) = self.target {
+                        volume::verify(expected)?;
+                    }
                     branches[i] = Some(
                         match Branch::start(&self.folder, i, self.volume, self.anchors[i]) {
                             Err(DENIED) => {
@@ -365,6 +388,16 @@ impl<'a> Session<'a> {
 fn cold<'a>(
     root: &'a Owned,
     target: Option<Volume>,
+    outline: Option<&mut Builder>,
+    emit: impl FnMut(Option<(usize, Reading)>),
+) -> Check<(Session<'a>, [Reading; 3])> {
+    cold_with(root, target, Schedule::default(), outline, emit)
+}
+
+fn cold_with<'a>(
+    root: &'a Owned,
+    target: Option<Volume>,
+    schedule: Schedule,
     mut outline: Option<&mut Builder>,
     mut emit: impl FnMut(Option<(usize, Reading)>),
 ) -> Check<(Session<'a>, [Reading; 3])> {
@@ -377,7 +410,11 @@ fn cold<'a>(
     // of cause. The original session budget applies across all attempts.
     use folder_meter::progress::ATTEMPTS;
     for pass in 1..=ATTEMPTS {
-        match session.read_into(|slot, row| emit(Some((slot, row))), outline.as_deref_mut()) {
+        match session.read_into(
+            schedule,
+            |slot, row| emit(Some((slot, row))),
+            outline.as_deref_mut(),
+        ) {
             Ok((rows, false)) => return Ok((session, rows)),
             Ok((_, true)) => return Err("unexpected cache hit"),
             Err(super::watch::CHANGED) if pass == ATTEMPTS => return Err("frequent tree changes"),
@@ -770,53 +807,70 @@ mod tests {
         let target = (std::env::var("FOLDER_METER_CHECK_RUNNER_VOLUME").as_deref() == Ok("1"))
             .then(|| device().expect("runner drive"));
         let samples = if cfg!(debug_assertions) { 1 } else { 100 };
-        let mut first = Vec::new();
-        let mut all = Vec::new();
-        let mut warm = Vec::new();
-        let mut retries = 0;
-        for _ in 0..samples {
-            let start = Instant::now();
-            let mut order = Vec::with_capacity(3);
-            let (mut session, rows) = cold(&root, target, None, |event| match event {
-                Some((i, _)) => order.push((i, start.elapsed())),
-                None => {
-                    order.clear();
-                    retries += 1;
+        // Warm both paths once, then alternate AB/BA on the same tree. Each
+        // run creates its own watch and empty cache. Include retries in timing.
+        let mut times = [[const { Vec::new() }; 3], [const { Vec::new() }; 3]];
+        let mut retries = [0; 2];
+        let plans = [Schedule::Baseline, Schedule::default()];
+        for pair in 0..=samples {
+            for turn in 0..2 {
+                let plan = (pair + turn) % 2;
+                let start = Instant::now();
+                let mut order = Vec::with_capacity(3);
+                let mut resets = 0;
+                let (mut session, rows) =
+                    cold_with(&root, target, plans[plan], None, |event| match event {
+                        Some((i, _)) => order.push((i, start.elapsed())),
+                        None => {
+                            order.clear();
+                            resets += 1;
+                        }
+                    })
+                    .unwrap();
+                let elapsed = start.elapsed();
+                assert_eq!(
+                    rows.map(|r| r.size),
+                    [
+                        Size::Complete(big),
+                        Size::Complete(small),
+                        Size::Complete(0)
+                    ]
+                );
+                assert_eq!(rows[0].visited, 302);
+                assert_eq!(order.iter().map(|x| x.0).collect::<Vec<_>>(), [1, 2, 0]);
+                let now = Instant::now();
+                let (again, hit) = session.read(|_, _| panic!("revisited a branch")).unwrap();
+                let warm = now.elapsed();
+                assert!(hit);
+                assert_eq!(again, rows);
+                if pair == 0 {
+                    println!(
+                        "LAB_SETUP plan={:?} retries={resets} first_ns={} all_ns={}",
+                        plans[plan],
+                        order[0].1.as_nanos(),
+                        elapsed.as_nanos()
+                    );
+                } else {
+                    retries[plan] += resets;
+                    times[plan][0].push(order[0].1);
+                    times[plan][1].push(elapsed);
+                    times[plan][2].push(warm);
                 }
-            })
-            .unwrap();
-            let elapsed = start.elapsed();
-            assert_eq!(
-                rows.map(|r| r.size),
-                [
-                    Size::Complete(big),
-                    Size::Complete(small),
-                    Size::Complete(0)
-                ]
-            );
-            assert_eq!(rows[0].visited, 302);
-            assert_eq!(order.iter().map(|x| x.0).collect::<Vec<_>>(), [1, 2, 0]);
-            let now = Instant::now();
-            let (again, hit) = session.read(|_, _| panic!("revisited a branch")).unwrap();
-            warm.push(now.elapsed());
-            assert!(hit);
-            assert_eq!(again, rows);
-            first.push(order[0].1);
-            all.push(elapsed);
+            }
         }
-        println!(
-            "LAB_BATCH retries={retries} first_run_ns={}",
-            first[0].as_nanos()
-        );
-        for (stage, mut times) in [("first", first), ("all", all), ("warm", warm)] {
-            times.sort_unstable();
-            let p = |rank: usize| times[(rank * times.len()).div_ceil(100) - 1].as_nanos();
-            println!(
-                "LAB_TIMING stage={stage} files=302 n={samples} p50_ns={} p95_ns={} max_ns={}",
-                p(50),
-                p(95),
-                p(100)
-            );
+        for (index, series) in times.into_iter().enumerate() {
+            let plan = plans[index];
+            println!("LAB_BATCH plan={plan:?} retries={}", retries[index]);
+            for (stage, mut values) in ["first", "all", "warm"].into_iter().zip(series) {
+                values.sort_unstable();
+                let p = |rank: usize| values[(rank * values.len()).div_ceil(100) - 1].as_nanos();
+                println!(
+                    "LAB_TIMING plan={plan:?} stage={stage} files=302 n={samples} p50_ns={} p95_ns={} max_ns={}",
+                    p(50),
+                    p(95),
+                    p(100)
+                );
+            }
         }
         // Cancellation of a still-pending watch must release its share.
         fs::remove_dir(f.branch(2)).unwrap();
@@ -998,6 +1052,37 @@ mod tests {
             Session::start(&root, Some(original)),
             Err("drive changed")
         ));
+    }
+
+    #[test]
+    fn native_changed_drive_blocks_buffered_children_after_a_pause() {
+        let mut f = Fixture::create("pause");
+        for i in 0..48 {
+            f.write(f.branch(0).join(format!("item-{i:02}")), 4096);
+        }
+        let root = f.handle();
+        let original = mock_volume(12);
+        let _guard = SimulatedDrive::set(Ok(original));
+        let mut delivered = Vec::new();
+        ITEM_OPENS.set(0);
+        let result = cold(&root, Some(original), None, |event| {
+            let Some((i, _)) = event else {
+                delivered.clear();
+                ITEM_OPENS.set(0);
+                return;
+            };
+            delivered.push(i);
+            if i == 2 {
+                // Both empty siblings have been delivered. The first branch
+                // still has 16 unconsumed names in its 16 KiB page.
+                assert_eq!(ITEM_OPENS.get(), 32);
+                volume::SIMULATED.set(Some(Ok(mock_volume(13))));
+            }
+        });
+        assert!(matches!(result, Err("drive changed")));
+        assert_eq!(delivered, [1, 2]);
+        assert_eq!(ITEM_OPENS.get(), 32);
+        println!("LAB_FS paused before=32 after=32 published=false");
     }
 
     #[test]
