@@ -107,7 +107,9 @@ mod tests {
 
     #[test]
     fn native_binding_to_pixels_is_independent_of_sort_and_provider_order() {
-        use folder_meter::binding::{Header, Layout, NAMES, Row, Shell, confirm};
+        use folder_meter::binding::{
+            Header, Layout, NAMES, Row, RuntimeId, Shell, SizeCell, confirm,
+        };
         use std::time::Duration;
         const ORDERS: [[usize; 3]; 6] = [
             [0, 1, 2],
@@ -135,9 +137,14 @@ mod tests {
                     ..area
                 };
                 slots.push(Row {
+                    id: RuntimeId::new(&[2, id as i32]).unwrap(),
                     name: NAMES[id].into(),
                     rect,
-                    sizes: vec![(Bounds { left: -300, ..rect }, true)],
+                    sizes: vec![SizeCell {
+                        id: RuntimeId::new(&[3, id as i32]).unwrap(),
+                        rect: Bounds { left: -300, ..rect },
+                        empty: true,
+                    }],
                 });
             }
             let shell = Shell {
@@ -151,6 +158,7 @@ mod tests {
                 let layout = Layout {
                     headers: vec![
                         Header {
+                            id: RuntimeId::new(&[1, 0]).unwrap(),
                             rect: Bounds {
                                 bottom: 0,
                                 right: -300,
@@ -159,6 +167,7 @@ mod tests {
                             size_label: false,
                         },
                         Header {
+                            id: RuntimeId::new(&[1, 1]).unwrap(),
                             rect: Bounds {
                                 bottom: 0,
                                 left: -300,

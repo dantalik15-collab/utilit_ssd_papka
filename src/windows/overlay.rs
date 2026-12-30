@@ -9,7 +9,9 @@ use folder_meter::{
     overlay::{Frame, refresh_after, renew},
 };
 use std::{
+    os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     sync::{
+        Arc,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
@@ -19,7 +21,10 @@ use windows::{
     Win32::{
         Foundation::*,
         Graphics::Dwm::*,
-        System::LibraryLoader::GetModuleHandleW,
+        System::{
+            LibraryLoader::GetModuleHandleW,
+            Threading::{CreateEventW, SetEvent, WaitForSingleObject},
+        },
         UI::{Accessibility::*, HiDpi::*, WindowsAndMessaging::*},
     },
     core::w,
@@ -176,6 +181,7 @@ fn unobstructed(frame: &Frame, layer: HWND) -> Check<()> {
         ..Default::default()
     };
     let mut pid = 0;
+    let mut view_pid = 0;
     let mut cloaked = 0u32;
     // SAFETY: read-only HWND queries into local buffers. No cross-process
     // synchronous SendMessage or input attachment.
@@ -183,6 +189,8 @@ fn unobstructed(frame: &Frame, layer: HWND) -> Check<()> {
         let thread = GetWindowThreadProcessId(root, Some(&mut pid));
         if thread == 0
             || pid != frame.pid
+            || GetWindowThreadProcessId(view, Some(&mut view_pid)) == 0
+            || view_pid != frame.pid
             || GetForegroundWindow() != root
             || !IsWindowVisible(root).as_bool()
             || IsIconic(root).as_bool()
@@ -234,6 +242,31 @@ fn unobstructed(frame: &Frame, layer: HWND) -> Check<()> {
     Err("window order budget")
 }
 
+// Auto-reset is sufficient: only one capture can be in flight. The worker
+// holds a reference to the event, never to the overlay window.
+fn reply_event() -> Check<Arc<OwnedHandle>> {
+    // SAFETY: transfer ownership of a newly created unnamed event once.
+    unsafe {
+        let event = CreateEventW(None, false, false, None).map_err(|_| "reply event")?;
+        Ok(Arc::new(OwnedHandle::from_raw_handle(event.0)))
+    }
+}
+
+fn wait_for_activity(process: &common::Owned, ready: &OwnedHandle, wait: u32) -> Check<()> {
+    // Put process exit first so it takes precedence over a simultaneous reply.
+    let handles = [process.0, HANDLE(ready.as_raw_handle())];
+    // SAFETY: both handles remain owned through this message-aware wait.
+    match unsafe {
+        MsgWaitForMultipleObjectsEx(Some(&handles), wait, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
+    } {
+        WAIT_OBJECT_0 => Err("Explorer process ended"),
+        WAIT_FAILED => Err("message wait"),
+        WAIT_TIMEOUT => Ok(()),
+        state if state.0 == WAIT_OBJECT_0.0 + 1 || state.0 == WAIT_OBJECT_0.0 + 2 => Ok(()),
+        _ => Err("unexpected wait state"),
+    }
+}
+
 fn pump() -> Check<()> {
     // SAFETY: dispatch queued messages on the window thread. Never keep
     // drawing through a backlog that could contain a pending invalidation.
@@ -283,6 +316,8 @@ fn trial(light: bool, timing: &mut Timing) -> Check<()> {
     let clock = Instant::now();
     let (request, work) = mpsc::sync_channel::<()>(1);
     let (answer, result) = mpsc::sync_channel(1);
+    let ready = reply_event()?;
+    let wake = Arc::clone(&ready);
     std::thread::Builder::new()
         .spawn(move || {
             let mut reader = match explorer::Reader::new() {
@@ -292,10 +327,21 @@ fn trial(light: bool, timing: &mut Timing) -> Check<()> {
                     return;
                 }
             };
+            let mut first = true;
             while work.recv().is_ok() {
                 let reply = reader.capture(true);
                 let failed = reply.is_err();
-                if answer.send(reply).is_err() || failed {
+                if answer.send(reply).is_err() {
+                    break;
+                }
+                // The initial response is received directly before layer creation.
+                // SAFETY: this Arc keeps the event alive even after a timeout.
+                if !first && unsafe { SetEvent(HANDLE(wake.as_raw_handle())) }.is_err() {
+                    STALE.store(true, Ordering::Release);
+                    break;
+                }
+                first = false;
+                if failed {
                     break;
                 }
             }
@@ -304,11 +350,12 @@ fn trial(light: bool, timing: &mut Timing) -> Check<()> {
 
     request.try_send(()).map_err(|_| "initial request")?;
     let frame = result
-        .recv_timeout(Duration::from_secs(3))
+        .recv_timeout(MAX_AGE.saturating_sub(clock.elapsed()))
         .map_err(|_| "initial capture timeout or failure")??;
     if clock.elapsed() >= MAX_AGE {
         return Err("initial capture expired");
     }
+    let process = explorer::pin_process(frame.pid, frame.born)?;
     let _system = Events::watch(frame.pid, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND)?;
     let _objects = Events::watch(frame.pid, EVENT_OBJECT_CREATE, EVENT_OBJECT_CONTENTSCROLLED)?;
     let window = Layer::new()?;
@@ -353,6 +400,10 @@ fn trial(light: bool, timing: &mut Timing) -> Check<()> {
         }
         unobstructed(&frame, window.0)?;
         pump()?;
+        // SAFETY: never block on Explorer, even on the first frame.
+        if unsafe { WaitForSingleObject(process.0, 0) } != WAIT_TIMEOUT {
+            return Err("Explorer process ended");
+        }
         if clock.elapsed() - last >= MAX_AGE {
             return Err("geometry expired");
         }
@@ -377,17 +428,33 @@ fn trial(light: bool, timing: &mut Timing) -> Check<()> {
             .saturating_sub(clock.elapsed() - last)
             .as_millis()
             .min(25) as u32;
-        if unsafe { MsgWaitForMultipleObjectsEx(None, wait, QS_ALLINPUT, MWMO_INPUTAVAILABLE) }
-            == WAIT_FAILED
-        {
-            return Err("message wait");
-        }
+        wait_for_activity(&process, &ready, wait)?;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn native_process_end_beats_simultaneous_reply_without_waiting() {
+        let ready = reply_event().unwrap();
+        let response = HANDLE(ready.as_raw_handle());
+        // SAFETY: an unnamed test event models a signalled process handle.
+        // No real process is started or terminated.
+        unsafe {
+            let process = common::Owned(CreateEventW(None, true, false, None).unwrap());
+            SetEvent(response).unwrap();
+            wait_for_activity(&process, &ready, 0).unwrap();
+            assert_eq!(WaitForSingleObject(response, 0), WAIT_TIMEOUT);
+            SetEvent(response).unwrap();
+            SetEvent(process.0).unwrap();
+            assert_eq!(
+                wait_for_activity(&process, &ready, 0),
+                Err("Explorer process ended")
+            );
+            assert_eq!(WaitForSingleObject(response, 0), WAIT_OBJECT_0);
+        }
+    }
     #[test]
     fn hidden_layer_has_no_owner_input_or_topmost_and_is_destroyed() {
         let layer = Layer::new().unwrap();

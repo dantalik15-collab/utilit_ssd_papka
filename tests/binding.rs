@@ -19,21 +19,28 @@ fn fixture() -> (Shell, Layout) {
     let mut l = Layout {
         headers: vec![
             Header {
+                id: RuntimeId::new(&[1, 0]).unwrap(),
                 rect: rect(-100, -20, 0, 0),
                 size_label: true,
             },
             Header {
+                id: RuntimeId::new(&[1, 1]).unwrap(),
                 rect: rect(-200, -20, -100, 0),
                 size_label: false,
             },
         ],
         rows: vec![],
     };
-    for (name, y) in NAMES.into_iter().zip([0, 20, 40]) {
+    for (i, (name, y)) in NAMES.into_iter().zip([0, 20, 40]).enumerate() {
         l.rows.push(Row {
+            id: RuntimeId::new(&[2, i as i32]).unwrap(),
             name: name.into(),
             rect: rect(-200, y, 0, y + 20),
-            sizes: vec![(rect(-99, y, -2, y + 20), true)],
+            sizes: vec![SizeCell {
+                id: RuntimeId::new(&[3, i as i32]).unwrap(),
+                rect: rect(-99, y, -2, y + 20),
+                empty: true,
+            }],
         });
     }
     (s, l)
@@ -71,13 +78,19 @@ fn column_moved_or_duplicated() {
 #[test]
 fn no_blank_cell_proof_no_result() {
     let (s, mut l) = fixture();
-    let c = l.rows[0].sizes[0];
+    let c = l.rows[0].sizes[0].clone();
     for sizes in [
         vec![],
-        vec![c, c],
-        vec![(c.0, false)],
-        vec![(rect(-120, 0, -1, 20), true)],
-        vec![(rect(-80, 10, -10, 21), true)],
+        vec![c.clone(), c.clone()],
+        vec![SizeCell { empty: false, ..c }],
+        vec![SizeCell {
+            rect: rect(-120, 0, -1, 20),
+            ..c
+        }],
+        vec![SizeCell {
+            rect: rect(-80, 10, -10, 21),
+            ..c
+        }],
     ] {
         l.rows[0].sizes = sizes;
         assert!(bind(&s, &l).is_err());
@@ -101,7 +114,7 @@ fn navigation_reflow_and_deadline() {
     changed.view += 1;
     assert!(confirm(&s, &changed, &l, &l, Duration::ZERO).is_err());
     let mut other = l.clone();
-    other.rows[0].sizes[0].0.left += 1;
+    other.rows[0].sizes[0].rect.left += 1;
     assert!(confirm(&s, &s, &l, &other, Duration::ZERO).is_err());
 }
 
@@ -171,7 +184,7 @@ fn missed_deadline_or_occupied_cell_permanently_revokes_trial() {
             .unwrap();
         let mut next = layout.clone();
         if !expired {
-            next.rows[2].sizes[0].1 = false;
+            next.rows[2].sizes[0].empty = false;
         }
         let elapsed = if expired { MAX_AGE } else { Duration::ZERO };
         assert!(
@@ -190,4 +203,90 @@ fn missed_deadline_or_occupied_cell_permanently_revokes_trial() {
             Err("view revoked")
         );
     }
+}
+
+#[test]
+fn runtime_ids_keep_all_words_and_length_without_logging_them() {
+    assert!(RuntimeId::new(&[]).is_err());
+    assert!(RuntimeId::new(&[1; MAX_RUNTIME_WORDS + 1]).is_err());
+    let mut full = [i32::MIN; MAX_RUNTIME_WORDS];
+    let a = RuntimeId::new(&full).unwrap();
+    full[MAX_RUNTIME_WORDS - 1] = i32::MAX;
+    assert_ne!(a, RuntimeId::new(&full).unwrap());
+    assert_ne!(
+        RuntimeId::new(&[-1]).unwrap(),
+        RuntimeId::new(&[-1, 0]).unwrap()
+    );
+    assert_eq!(format!("{a:?}"), "RuntimeId(..)");
+}
+
+#[test]
+fn repeated_runtime_ids_are_rejected_across_all_roles() {
+    let (shell, layout) = fixture();
+    let mut cases = 0;
+    for first in 0..8 {
+        for second in 0..first {
+            let mut l = layout.clone();
+            let mut ids: Vec<_> = l
+                .headers
+                .iter_mut()
+                .map(|h| &mut h.id)
+                .chain(
+                    l.rows
+                        .iter_mut()
+                        .flat_map(|r| [&mut r.id, &mut r.sizes[0].id]),
+                )
+                .collect();
+            *ids[first] = *ids[second];
+            assert_eq!(bind(&shell, &l), Err("ambiguous RuntimeId"));
+            cases += 1;
+        }
+    }
+    assert_eq!(cases, 28);
+}
+
+#[test]
+fn replacement_at_identical_coordinates_revokes_every_role() {
+    let (shell, layout) = fixture();
+    let cells = bind(&shell, &layout).unwrap();
+    for i in 0..8 {
+        let mut next = layout.clone();
+        let other = RuntimeId::new(&[77, -5, i as i32]).unwrap();
+        match i {
+            0..=1 => next.headers[i].id = other,
+            2..=4 => next.rows[i - 2].id = other,
+            _ => next.rows[i - 5].sizes[0].id = other,
+        }
+        // Both views are individually valid and yield exactly the same rectangles.
+        assert_eq!(bind(&shell, &next), Ok(cells));
+        assert_eq!(
+            confirm(&shell, &shell, &layout, &next, Duration::ZERO),
+            Err("unstable view")
+        );
+        let mut trial = Trial::default();
+        let mut accept =
+            |l: &Layout| trial.accept(shell.clone(), &shell, l.clone(), l, Duration::ZERO);
+        assert_eq!(accept(&layout), Ok(cells));
+        assert_eq!(accept(&next), Err("layout changed between confirmations"));
+        assert_eq!(accept(&layout), Err("view revoked"));
+    }
+}
+
+#[test]
+fn full_header_budget_checks_the_last_cell() {
+    let (mut shell, mut layout) = fixture();
+    shell.columns = 32;
+    shell.size_column = 31;
+    shell.bounds.left = -500;
+    for i in 0..30 {
+        let left = -500 + i * 10;
+        layout.headers.push(Header {
+            id: RuntimeId::new(&[4, i]).unwrap(),
+            rect: rect(left, -20, left + 10, 0),
+            size_label: false,
+        });
+    }
+    assert!(bind(&shell, &layout).is_ok());
+    layout.rows[2].sizes[0].id = layout.headers[31].id;
+    assert_eq!(bind(&shell, &layout), Err("ambiguous RuntimeId"));
 }

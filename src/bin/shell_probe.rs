@@ -50,7 +50,11 @@ fn main() -> std::process::ExitCode {
         };
     }
     match common::bounded(explorer::measure) {
-        Ok(cells) => {
+        Ok((cells, elapsed)) => {
+            println!(
+                "LAB_BINDING captures=2 runtime_ids=verified elapsed_us={}",
+                elapsed.as_micros()
+            );
             for (name, cell) in explorer::NAMES.iter().zip(cells) {
                 println!(
                     "{name}: x={}..{}, y={}..{}",

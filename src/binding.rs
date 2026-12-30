@@ -35,17 +35,52 @@ pub struct Shell {
     /// Physical screen positions of PIDLs, in NAMES order.
     pub origins: [(i32, i32); 3],
 }
+/// Opaque UIA values are comparable only during one observation. They can
+/// be reused by the provider and are never interpreted as filesystem IDs.
+pub const MAX_RUNTIME_WORDS: usize = 32;
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct RuntimeId {
+    len: u8,
+    words: [i32; MAX_RUNTIME_WORDS],
+}
+impl RuntimeId {
+    pub fn new(input: &[i32]) -> Check<Self> {
+        if !(1..=MAX_RUNTIME_WORDS).contains(&input.len()) {
+            return Err("unsupported RuntimeId length");
+        }
+        let mut words = [0; MAX_RUNTIME_WORDS];
+        words[..input.len()].copy_from_slice(input);
+        Ok(Self {
+            len: input.len() as u8,
+            words,
+        })
+    }
+}
+impl std::fmt::Debug for RuntimeId {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str("RuntimeId(..)")
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Header {
+    pub id: RuntimeId,
     pub rect: Bounds,
     pub size_label: bool,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SizeCell {
+    pub id: RuntimeId,
+    pub rect: Bounds,
+    pub empty: bool,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Row {
+    pub id: RuntimeId,
     pub name: String,
     pub rect: Bounds,
     /// Only UIA children with AutomationId System.Size belong here.
-    pub sizes: Vec<(Bounds, bool)>, // bounds and whether the name is empty
+    pub sizes: Vec<SizeCell>,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Layout {
@@ -61,6 +96,26 @@ pub fn bind(shell: &Shell, layout: &Layout) -> Check<[Bounds; 3]> {
         || layout.rows.len() != NAMES.len()
     {
         return Err("unexpected view membership");
+    }
+    // Check uniqueness across roles as well as within each collection.
+    // The checks above bound this to 32 headers, three rows and three cells.
+    let mut ids = [&layout.headers[0].id; 32 + 2 * NAMES.len()];
+    let elements = layout
+        .headers
+        .iter()
+        .map(|h| &h.id)
+        .chain(layout.rows.iter().map(|row| &row.id))
+        .chain(
+            layout
+                .rows
+                .iter()
+                .filter_map(|row| row.sizes.first().map(|cell| &cell.id)),
+        );
+    for (i, id) in elements.enumerate() {
+        if ids[..i].contains(&id) {
+            return Err("ambiguous RuntimeId");
+        }
+        ids[i] = id;
     }
     // Column count is already checked. Avoid allocating on every recheck.
     let mut storage = [&layout.headers[0]; 32];
@@ -102,7 +157,14 @@ pub fn bind(shell: &Shell, layout: &Layout) -> Check<[Bounds; 3]> {
         {
             return Err("Shell position does not identify a unique visible row");
         }
-        let [(cell, true)] = row.sizes.as_slice() else {
+        let [
+            SizeCell {
+                rect: cell,
+                empty: true,
+                ..
+            },
+        ] = row.sizes.as_slice()
+        else {
             return Err("missing, duplicate or occupied System.Size cell");
         };
         if !r.contains(*cell) || cell.left < col.left || cell.right > col.right {

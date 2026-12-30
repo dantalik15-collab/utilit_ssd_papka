@@ -3,17 +3,23 @@ use crate::{
     shell, volume,
 };
 pub use folder_meter::binding::NAMES;
-use folder_meter::binding::{self, Bounds, Header, Layout, Row};
-use std::time::Instant;
+use folder_meter::binding::{
+    self, Bounds, Header, Layout, MAX_RUNTIME_WORDS, Row, RuntimeId, SizeCell,
+};
+use std::time::{Duration, Instant};
 use windows::{
     Win32::{
         Foundation::*,
         Security::*,
         System::{
             Com::*,
+            Ole::{
+                SafeArrayGetDim, SafeArrayGetElement, SafeArrayGetElemsize, SafeArrayGetLBound,
+                SafeArrayGetUBound, SafeArrayGetVartype,
+            },
             SystemInformation::GetWindowsDirectoryW,
             Threading::*,
-            Variant::{VARIANT, VT_BSTR},
+            Variant::{VARIANT, VT_ARRAY, VT_BSTR, VT_I4},
         },
         UI::{Accessibility::*, HiDpi::*, WindowsAndMessaging::*},
     },
@@ -66,7 +72,42 @@ struct Target {
     window: HWND,
     pid: u32,
     rect: RECT,
-    born: FILETIME,
+    born: u64,
+}
+fn created(process: HANDLE) -> Check<u64> {
+    let mut time = FILETIME::default();
+    // SAFETY: the caller holds a process handle with query access.
+    unsafe {
+        GetProcessTimes(
+            process,
+            &mut time,
+            &mut FILETIME::default(),
+            &mut FILETIME::default(),
+            &mut FILETIME::default(),
+        )
+    }
+    .map_err(|_| "process lifetime")?;
+    Ok((u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime))
+}
+
+/// Keep the validated process object alive throughout the window trial.
+/// A replacement with the same numeric PID cannot inherit this wait handle.
+pub fn pin_process(pid: u32, born: u64) -> Check<Owned> {
+    // SAFETY: read and wait rights only. The handle is never inherited.
+    let process = Owned(
+        unsafe {
+            OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+                false,
+                pid,
+            )
+        }
+        .map_err(|_| "process watch")?,
+    );
+    if created(process.0)? != born || unsafe { WaitForSingleObject(process.0, 0) } != WAIT_TIMEOUT {
+        return Err("Explorer process changed");
+    }
+    Ok(process)
 }
 fn foreground() -> Check<(Target, Owned)> {
     // SAFETY: synchronous window queries into local buffers. Keep a process
@@ -118,15 +159,7 @@ fn foreground() -> Check<(Target, Owned)> {
         if logon(process.0)? != logon(GetCurrentProcess())? {
             return Err("different logon or session");
         }
-        let mut born = FILETIME::default();
-        GetProcessTimes(
-            process.0,
-            &mut born,
-            &mut FILETIME::default(),
-            &mut FILETIME::default(),
-            &mut FILETIME::default(),
-        )
-        .map_err(|_| "process lifetime")?;
+        let born = created(process.0)?;
         Ok((
             Target {
                 window: h,
@@ -155,6 +188,43 @@ fn name(item: &IUIAutomationElement) -> Check<String> {
         }
         String::from_utf16(text).map_err(|_| "name encoding")
     }
+}
+fn decode_id(value: &VARIANT) -> Check<RuntimeId> {
+    // SAFETY: the cached VARIANT owns this SAFEARRAY. Check the discriminator
+    // before inspecting the union. No array pointer escapes this call.
+    unsafe {
+        let inner = &value.Anonymous.Anonymous;
+        if inner.vt != (VT_ARRAY | VT_I4) {
+            return Err("RuntimeId unavailable");
+        }
+        let array = inner.Anonymous.parray;
+        if array.is_null()
+            || SafeArrayGetDim(array) != 1
+            || SafeArrayGetVartype(array).map_err(|_| "RuntimeId type")? != VT_I4
+            || SafeArrayGetElemsize(array) as usize != size_of::<i32>()
+            || SafeArrayGetLBound(array, 1).map_err(|_| "RuntimeId bounds")? != 0
+        {
+            return Err("RuntimeId shape");
+        }
+        let end = SafeArrayGetUBound(array, 1).map_err(|_| "RuntimeId bounds")?;
+        if !(0..MAX_RUNTIME_WORDS as i32).contains(&end) {
+            return Err("unsupported RuntimeId length");
+        }
+        let mut words = [0; MAX_RUNTIME_WORDS];
+        let used = &mut words[..=end as usize];
+        for (i, word) in used.iter_mut().enumerate() {
+            // Verified one dimension and an element type and size of i32 above.
+            SafeArrayGetElement(array, &(i as i32), std::ptr::from_mut(word).cast())
+                .map_err(|_| "RuntimeId element")?;
+        }
+        RuntimeId::new(used)
+    }
+}
+fn runtime_id(item: &IUIAutomationElement) -> Check<RuntimeId> {
+    // SAFETY: read the same cache as the coordinates, never a later live ID.
+    let value = unsafe { item.GetCachedPropertyValueEx(UIA_RuntimeIdPropertyId, true) }
+        .map_err(|_| "cached RuntimeId")?;
+    decode_id(&value)
 }
 fn bounds(item: &IUIAutomationElement, pid: u32) -> Check<Bounds> {
     // SAFETY: reads only requested, cached properties on this MTA.
@@ -193,6 +263,7 @@ impl Query {
                 .map_err(|_| "filter")?;
             let cache = api.CreateCacheRequest().map_err(|_| "UIA cache")?;
             for property in [
+                UIA_RuntimeIdPropertyId,
                 UIA_NamePropertyId,
                 UIA_ProcessIdPropertyId,
                 UIA_BoundingRectanglePropertyId,
@@ -285,13 +356,14 @@ impl Reader {
             let mut headers = Vec::new();
             for item in self.headers.collect(&root)? {
                 headers.push(Header {
+                    id: runtime_id(&item)?,
                     rect: bounds(&item, pid)?,
                     size_label: matches!(name(&item)?.as_str(), "Size" | "Размер"),
                 });
             }
             let mut rows = Vec::new();
             for row in self.rows.collect(&root)? {
-                let mut sizes = Vec::new();
+                let mut sizes = Vec::with_capacity(1);
                 let children = row.GetCachedChildren().map_err(|_| "no cell data")?;
                 let n = children.Length().map_err(|_| "child count")?;
                 if !(1..=32).contains(&n) {
@@ -301,10 +373,18 @@ impl Reader {
                     let item = children.GetElement(i).map_err(|_| "cached cell")?;
                     let key = item.CachedAutomationId().map_err(|_| "cell identity")?;
                     if key.iter().copied().eq("System.Size".encode_utf16()) {
-                        sizes.push((bounds(&item, pid)?, name(&item)?.is_empty()));
+                        if !sizes.is_empty() {
+                            return Err("duplicate System.Size cell");
+                        }
+                        sizes.push(SizeCell {
+                            id: runtime_id(&item)?,
+                            rect: bounds(&item, pid)?,
+                            empty: name(&item)?.is_empty(),
+                        });
                     }
                 }
                 rows.push(Row {
+                    id: runtime_id(&row)?,
                     name: name(&row)?,
                     rect: bounds(&row, pid)?,
                     sizes,
@@ -315,8 +395,8 @@ impl Reader {
     }
 
     pub fn capture(&mut self, overlay: bool) -> Check<folder_meter::overlay::Frame> {
-        let (initial, _process) = foreground()?;
         let started = Instant::now();
+        let (initial, _process) = foreground()?;
         let target = match self.device {
             Some(original) => {
                 volume::verify(original)?;
@@ -345,6 +425,11 @@ impl Reader {
             .sample(initial.window.0 as isize, initial.pid, overlay)?;
         check()?;
         self.device = Some(target);
+        // SAFETY: query only the foreground window just revalidated above.
+        let dpi = unsafe { GetDpiForWindow(initial.window) };
+        if !(96..=480).contains(&dpi) {
+            return Err("unsupported display or font");
+        }
         let cells = self.trial.accept(first, &last, a, &b, started.elapsed())?;
         let RECT {
             left,
@@ -355,8 +440,7 @@ impl Reader {
         Ok(folder_meter::overlay::Frame {
             window: initial.window.0 as isize,
             pid: initial.pid,
-            born: (u64::from(initial.born.dwHighDateTime) << 32)
-                | u64::from(initial.born.dwLowDateTime),
+            born: initial.born,
             rect: Bounds {
                 left,
                 top,
@@ -365,16 +449,60 @@ impl Reader {
             },
             view: last.view,
             viewport: last.bounds,
-            dpi: unsafe { GetDpiForWindow(initial.window) },
+            dpi,
             cells,
         })
     }
 }
-pub fn measure() -> Check<[Bounds; 3]> {
-    Ok(Reader::new()?.capture(false)?.cells)
+pub fn measure() -> Check<([Bounds; 3], Duration)> {
+    // Exercise a renewal without creating a popup. Reject different geometry
+    // or a new process even when both individual captures look consistent.
+    let clock = Instant::now();
+    let mut reader = Reader::new()?;
+    let first = reader.capture(false)?;
+    let process = pin_process(first.pid, first.born)?;
+    let second_start = clock.elapsed();
+    if second_start >= binding::MAX_AGE {
+        return Err("initial capture expired");
+    }
+    let next = reader.capture(false)?;
+    // SAFETY: the process object remains owned across both observations.
+    if unsafe { WaitForSingleObject(process.0, 0) } != WAIT_TIMEOUT {
+        return Err("Explorer process ended");
+    }
+    let elapsed = clock.elapsed();
+    folder_meter::overlay::renew(&first, &next, Duration::ZERO, second_start, elapsed)?;
+    Ok((next.cells, elapsed))
 }
 #[cfg(test)]
 mod tests {
+    use super::*;
+    #[test]
+    fn native_lifetime_check_rejects_recycled_pid() {
+        // SAFETY: pseudo-handle for this test process.
+        let born = created(unsafe { GetCurrentProcess() }).unwrap();
+        let pid = std::process::id();
+        let live = pin_process(pid, born).unwrap();
+        assert_eq!(unsafe { WaitForSingleObject(live.0, 0) }, WAIT_TIMEOUT);
+        assert!(matches!(
+            pin_process(pid, born ^ 1),
+            Err("Explorer process changed")
+        ));
+    }
+    #[test]
+    fn native_runtime_id_preserves_signed_words_and_rejects_non_arrays() {
+        use windows::Win32::System::Variant::InitVariantFromInt32Array;
+        assert!(decode_id(&VARIANT::default()).is_err());
+        assert!(decode_id(&VARIANT::from(42i32)).is_err());
+        for n in [2, 5, MAX_RUNTIME_WORDS, MAX_RUNTIME_WORDS + 1] {
+            let mut input = vec![-1; n];
+            input[0] = i32::MIN;
+            input[n - 1] = i32::MAX;
+            // SAFETY: the API copies the valid input into an owned VARIANT.
+            let v = unsafe { InitVariantFromInt32Array(&input) }.unwrap();
+            assert_eq!(decode_id(&v), RuntimeId::new(&input));
+        }
+    }
     #[test]
     fn native_ui_automation_queries_initialize_and_release() {
         // No Explorer window, search or user interaction.

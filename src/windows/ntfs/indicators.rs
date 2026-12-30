@@ -1,7 +1,7 @@
 //! Test-only NTFS → GDI check. No real window, screen or Shell calls.
 use super::{tests::Fixture, *};
 use folder_meter::{
-    binding::{Bounds, Header, Layout, Row, Shell, Trial},
+    binding::{Bounds, Header, Layout, Row, RuntimeId, Shell, SizeCell, Trial},
     overlay::Frame as ViewFrame,
 };
 use std::{fs, io::Write};
@@ -24,15 +24,21 @@ fn layout(order: [usize; 3]) -> (Shell, Layout) {
         };
         origins[slot] = (-580, top + 5);
         rows.push(Row {
+            id: RuntimeId::new(&[2, slot as i32]).unwrap(),
             name: NAMES[slot].into(),
             rect,
-            sizes: vec![(Bounds { left: -300, ..rect }, true)],
+            sizes: vec![SizeCell {
+                id: RuntimeId::new(&[3, slot as i32]).unwrap(),
+                rect: Bounds { left: -300, ..rect },
+                empty: true,
+            }],
         });
     }
     // UIA collection order is deliberately independent of the screen order.
     rows.reverse();
     let headers = vec![
         Header {
+            id: RuntimeId::new(&[1, 0]).unwrap(),
             rect: Bounds {
                 bottom: 0,
                 right: -300,
@@ -41,6 +47,7 @@ fn layout(order: [usize; 3]) -> (Shell, Layout) {
             size_label: false,
         },
         Header {
+            id: RuntimeId::new(&[1, 1]).unwrap(),
             rect: Bounds {
                 bottom: 0,
                 left: -300,
