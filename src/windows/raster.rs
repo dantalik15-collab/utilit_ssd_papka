@@ -1,7 +1,8 @@
 //! One immutable, premultiplied BGRA surface. The DC never reads the screen.
 use crate::common::Check;
 use folder_meter::{
-    Language, Level, Size, format_bytes,
+    ByteSize, Language, Level, Size,
+    label::Label,
     overlay::{Frame, Plan},
 };
 use windows::{
@@ -45,11 +46,9 @@ pub(crate) fn paint(
     if !(96..=480).contains(&frame.dpi) {
         return Err("DPI");
     }
-    let mut labels = sizes.map(|n| {
-        format!("Тест {}", format_bytes(n, Language::Ru))
-            .encode_utf16()
-            .collect::<Vec<_>>()
-    });
+    let label =
+        |n| Label::new(format_args!("Тест {}", ByteSize(n, Language::Ru))).ok_or("lab label");
+    let mut labels = [label(sizes[0])?, label(sizes[1])?, label(sizes[2])?];
     let mut level = Level::try_new(1, 3, 1024).ok_or("lab level")?;
     for (i, n) in sizes.into_iter().enumerate() {
         if !level.accept(level.ticket(i).ok_or("lab row")?, Size::Complete(n)) {
@@ -93,9 +92,10 @@ pub(crate) fn paint(
             return Err("font");
         }
         let mut extent = SIZE::default();
-        for label in &labels {
+        for label in &mut labels {
             let mut s = SIZE::default();
-            if !GetTextExtentPoint32W(dc, label, &mut s).as_bool() || s.cx <= 0 || s.cy <= 0 {
+            if !GetTextExtentPoint32W(dc, label.units(), &mut s).as_bool() || s.cx <= 0 || s.cy <= 0
+            {
                 return Err("measure text");
             }
             extent.cx = extent.cx.max(s.cx);
@@ -131,7 +131,7 @@ pub(crate) fn paint(
             };
             if DrawTextW(
                 dc,
-                label,
+                label.units(),
                 &mut r,
                 DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
             ) == 0

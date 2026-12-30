@@ -4,6 +4,7 @@
 
 pub mod binding;
 pub mod cpu;
+pub mod label;
 pub mod overlay;
 pub mod progress;
 pub mod records;
@@ -30,30 +31,38 @@ pub enum Language {
 }
 
 pub fn format_bytes(bytes: u128, language: Language) -> String {
-    let (units, sep) = match language {
-        Language::Ru => (["Б", "КиБ", "МиБ", "ГиБ", "ТиБ", "ПиБ"], ','),
-        Language::En => (["B", "KiB", "MiB", "GiB", "TiB", "PiB"], '.'),
-    };
-    let mut unit = 0;
-    let mut divisor = 1;
-    while unit + 1 < units.len() && bytes >= divisor * 1024 {
-        divisor *= 1024;
-        unit += 1;
-    }
-    let mut whole = bytes / divisor;
-    let mut frac = (bytes % divisor * 10 + divisor / 2) / divisor;
-    if frac == 10 {
-        frac = 0;
-        whole += 1;
-        if whole == 1024 && unit + 1 < units.len() {
+    ByteSize(bytes, language).to_string()
+}
+
+pub struct ByteSize(pub u128, pub Language);
+impl std::fmt::Display for ByteSize {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self(bytes, language) = *self;
+        let (units, sep) = match language {
+            Language::Ru => (["Б", "КиБ", "МиБ", "ГиБ", "ТиБ", "ПиБ"], ','),
+            Language::En => (["B", "KiB", "MiB", "GiB", "TiB", "PiB"], '.'),
+        };
+        let mut unit = 0;
+        let mut divisor = 1;
+        while unit + 1 < units.len() && bytes >= divisor * 1024 {
+            divisor *= 1024;
             unit += 1;
-            whole = 1;
         }
-    }
-    if frac == 0 {
-        format!("{whole} {}", units[unit])
-    } else {
-        format!("{whole}{sep}{frac} {}", units[unit])
+        let mut whole = bytes / divisor;
+        let mut frac = (bytes % divisor * 10 + divisor / 2) / divisor;
+        if frac == 10 {
+            frac = 0;
+            whole += 1;
+            if whole == 1024 && unit + 1 < units.len() {
+                unit += 1;
+                whole = 1;
+            }
+        }
+        if frac == 0 {
+            write!(out, "{whole} {}", units[unit])
+        } else {
+            write!(out, "{whole}{sep}{frac} {}", units[unit])
+        }
     }
 }
 

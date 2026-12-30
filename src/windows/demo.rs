@@ -1,6 +1,6 @@
 //! Standalone demo or progressive NTFS report. Filesystem work stays off the UI thread.
 use folder_meter::snapshot::{Folder, Snapshot};
-use folder_meter::{Language, Level, Size, format_bytes};
+use folder_meter::{ByteSize, Language, Level, Size, format_bytes, label::Label};
 use folder_meter::{
     binding::NAMES,
     progress::{Job, Preview, Scan, Update},
@@ -274,11 +274,61 @@ fn color(hex: u32) -> COLORREF {
 fn scale(n: i32, dpi: i32) -> i32 {
     (n * dpi + 48) / 96
 }
+// Keep GDI objects only for this paint. No font or bitmap survives a DPI change.
+const FONT_SIZES: [i32; 5] = [13, 14, 16, 17, 23];
 struct Canvas {
     dc: HDC,
     dpi: i32,
+    saved: i32,
+    brush: HBRUSH,
+    fonts: [OnceCell<HFONT>; FONT_SIZES.len()],
+    failed: Cell<bool>,
+}
+impl Drop for Canvas {
+    fn drop(&mut self) {
+        // SAFETY: restore the DC before deleting our fonts. The pen and
+        // brush belong to Windows and must never be deleted by the app.
+        unsafe {
+            let _ = RestoreDC(self.dc, self.saved);
+            for font in self.fonts.iter().filter_map(OnceCell::get) {
+                if !font.is_invalid() {
+                    let _ = DeleteObject((*font).into());
+                }
+            }
+        }
+    }
 }
 impl Canvas {
+    fn new(dc: HDC, dpi: i32) -> Option<Self> {
+        if dc.is_invalid() || !(1..=960).contains(&dpi) {
+            return None;
+        }
+        // SAFETY: private DC or BeginPaint DC, borrowed on the UI thread.
+        // On any initialization failure Drop restores its original state.
+        unsafe {
+            let saved = SaveDC(dc);
+            if saved == 0 {
+                return None;
+            }
+            let brush = GetStockObject(DC_BRUSH);
+            let canvas = Self {
+                dc,
+                dpi,
+                saved,
+                brush: HBRUSH(brush.0),
+                fonts: Default::default(),
+                failed: Cell::new(false),
+            };
+            if brush.is_invalid()
+                || SelectObject(dc, brush).is_invalid()
+                || SelectObject(dc, GetStockObject(NULL_PEN)).is_invalid()
+                || SetBkMode(dc, TRANSPARENT) == 0
+            {
+                return None;
+            }
+            Some(canvas)
+        }
+    }
     fn px(&self, n: i32) -> i32 {
         scale(n, self.dpi)
     }
@@ -291,66 +341,76 @@ impl Canvas {
         }
     }
     fn block(&self, r: RECT, radius: i32, hex: u32) {
-        if r.right <= r.left {
+        if self.failed.get() || r.right <= r.left {
             return;
         }
-        // SAFETY: dc is live during WM_PAINT. Restore selected objects before deletion.
+        // SAFETY: DC_BRUSH and NULL_PEN remain selected for this frame.
         unsafe {
-            let brush = CreateSolidBrush(color(hex));
-            if brush.is_invalid() {
+            if SetDCBrushColor(self.dc, color(hex)) == COLORREF(CLR_INVALID) {
+                self.failed.set(true);
                 return;
             }
-            if radius == 0 || r.right - r.left < self.px(2 * radius) {
-                FillRect(self.dc, &r, brush);
+            let d = self.px(radius * 2);
+            let ok = if radius == 0 || r.right - r.left < d {
+                FillRect(self.dc, &r, self.brush) != 0
             } else {
-                let b = SelectObject(self.dc, brush.into());
-                let p = SelectObject(self.dc, GetStockObject(NULL_PEN));
-                let d = self.px(radius * 2);
-                let _ = RoundRect(self.dc, r.left, r.top, r.right, r.bottom, d, d);
-                SelectObject(self.dc, p);
-                SelectObject(self.dc, b);
-            }
-            let _ = DeleteObject(brush.into());
+                RoundRect(self.dc, r.left, r.top, r.right, r.bottom, d, d).as_bool()
+            };
+            self.failed.set(!ok);
         }
     }
-    fn text(&self, mut r: RECT, s: &str, hex: u32, pt: i32, right: bool) {
-        let mut buf: Vec<_> = s.encode_utf16().collect();
-        // SAFETY: DrawTextW uses a local UTF-16 buffer and no DT_MODIFYSTRING.
+    fn text(&self, mut r: RECT, s: impl std::fmt::Display, hex: u32, pt: i32, right: bool) {
+        if self.failed.get() {
+            return;
+        }
+        let Some(mut label) = Label::new(s) else {
+            self.failed.set(true);
+            return;
+        };
+        if label.units().is_empty() {
+            return;
+        }
+        let Some(slot) = FONT_SIZES.iter().position(|&n| n == pt) else {
+            self.failed.set(true);
+            return;
+        };
+        // SAFETY: DrawTextW uses the supplied count and no DT_MODIFYSTRING.
+        // All selected fonts stay alive until the original DC is restored.
         unsafe {
-            let font = CreateFontW(
-                -self.px(pt),
-                0,
-                0,
-                0,
-                if pt >= 18 { 600 } else { 400 },
-                0,
-                0,
-                0,
-                DEFAULT_CHARSET,
-                OUT_DEFAULT_PRECIS,
-                CLIP_DEFAULT_PRECIS,
-                CLEARTYPE_QUALITY,
-                0,
-                w!("Segoe UI"),
-            );
-            if font.is_invalid() {
-                return;
+            let font = *self.fonts[slot].get_or_init(|| {
+                CreateFontW(
+                    -self.px(pt),
+                    0,
+                    0,
+                    0,
+                    if pt >= 18 { 600 } else { 400 },
+                    0,
+                    0,
+                    0,
+                    DEFAULT_CHARSET,
+                    OUT_DEFAULT_PRECIS,
+                    CLIP_DEFAULT_PRECIS,
+                    CLEARTYPE_QUALITY,
+                    0,
+                    w!("Segoe UI"),
+                )
+            });
+            if font.is_invalid()
+                || SelectObject(self.dc, font.into()).is_invalid()
+                || SetTextColor(self.dc, color(hex)) == COLORREF(CLR_INVALID)
+                || DrawTextW(
+                    self.dc,
+                    label.units(),
+                    &mut r,
+                    DT_VCENTER
+                        | DT_SINGLELINE
+                        | DT_NOPREFIX
+                        | DT_END_ELLIPSIS
+                        | if right { DT_RIGHT } else { DT_LEFT },
+                ) == 0
+            {
+                self.failed.set(true);
             }
-            let old = SelectObject(self.dc, font.into());
-            SetTextColor(self.dc, color(hex));
-            SetBkMode(self.dc, TRANSPARENT);
-            DrawTextW(
-                self.dc,
-                &mut buf,
-                &mut r,
-                DT_VCENTER
-                    | DT_SINGLELINE
-                    | DT_NOPREFIX
-                    | DT_END_ELLIPSIS
-                    | if right { DT_RIGHT } else { DT_LEFT },
-            );
-            SelectObject(self.dc, old);
-            let _ = DeleteObject(font.into());
         }
     }
     fn draw(&self, bounds: RECT, v: View) {
@@ -363,6 +423,8 @@ impl Canvas {
             EXAMPLES.with(|sets| {
                 if let Some(data) = &sets[v.folder.map_or(0, |i| i + 1)] {
                     self.table(bounds, v, Some(data), None);
+                } else {
+                    self.failed.set(true);
                 }
             });
         }
@@ -458,30 +520,39 @@ impl Canvas {
             self.block(rect(29, y + 17, 21, 14), 2, 0xf1ba48);
             self.block(rect(29, y + 20, 21, 11), 2, 0xffd675);
             self.text(rect(64, y, 276, 46), name, fg, 16, false);
-            let measured;
-            let (bar, label, complete) = if let Some(r) = report {
+            let bar = if let Some(r) = report {
                 let child = r.current(v).children()[slot];
-                measured = format_bytes(r.snapshot.folders()[child].total(), Language::Ru);
-                (
-                    r.snapshot.child_bar(v.folder.unwrap_or(0), slot, width),
-                    measured.as_str(),
-                    true,
-                )
+                let size = ByteSize(r.snapshot.folders()[child].total(), Language::Ru);
+                self.text(rect(472, y, 100, 46), size, fg, 16, true);
+                r.snapshot.child_bar(v.folder.unwrap_or(0), slot, width)
             } else if let Some(data) = data {
-                (
-                    data.level.bar(slot, width),
-                    data.labels[slot].as_str(),
-                    matches!(data.level.size(slot), Some(Size::Complete(_))),
-                )
-            } else {
-                let label = match PREVIEW.get().rows[i] {
-                    Size::Complete(n) => format_bytes(n, Language::Ru),
-                    Size::Partial(_) => "Пропуски".into(),
-                    Size::Limited => "Лимит".into(),
-                    Size::Denied => "Нет доступа".into(),
-                    _ => "Подсчёт…".into(),
+                let complete = matches!(data.level.size(slot), Some(Size::Complete(_)));
+                let area = if complete {
+                    rect(472, y, 100, 46)
+                } else {
+                    rect(352, y, 220, 46)
                 };
-                self.text(rect(354, y, 218, 46), &label, muted, 16, true);
+                self.text(area, &data.labels[slot], fg, 16, true);
+                data.level.bar(slot, width)
+            } else {
+                let area = rect(354, y, 218, 46);
+                match PREVIEW.get().rows[i] {
+                    Size::Complete(n) => {
+                        self.text(area, ByteSize(n, Language::Ru), muted, 16, true)
+                    }
+                    status => self.text(
+                        area,
+                        match status {
+                            Size::Partial(_) => "Пропуски",
+                            Size::Limited => "Лимит",
+                            Size::Denied => "Нет доступа",
+                            _ => "Подсчёт…",
+                        },
+                        muted,
+                        16,
+                        true,
+                    ),
+                }
                 continue;
             };
             let mut r = rect(352, y + 20, 112, 6);
@@ -494,12 +565,6 @@ impl Canvas {
                 r.right = r.left + bar.pixels as i32;
                 self.block(r, 3, fill);
             }
-            let label_rect = if complete {
-                rect(472, y, 100, 46)
-            } else {
-                rect(352, y, 220, 46)
-            };
-            self.text(label_rect, label, fg, 16, true);
         }
         self.block(rect(28, 258, 544, 1), 0, line);
         let details = rect(28, 269, 544, 28);
@@ -509,47 +574,69 @@ impl Canvas {
             self.text(hint, n.hint, muted, 14, false);
         } else if report.is_none() && data.is_none() {
             let preview = PREVIEW.get();
-            let count;
-            let info = if preview.visited != 0 {
-                count = format!(
-                    "Обработано записей   ·   {}     Данные предварительные",
-                    preview.visited
+            if preview.visited != 0 {
+                self.text(
+                    details,
+                    format_args!(
+                        "Обработано записей   ·   {}     Данные предварительные",
+                        preview.visited
+                    ),
+                    muted,
+                    14,
+                    false,
                 );
-                &count
-            } else if preview.attempt > 1 {
-                "Дерево изменилось. Повторная проверка…"
             } else {
-                "Проверка размеров. Пока видны предварительные данные."
-            };
-            self.text(details, info, muted, 14, false);
+                self.text(
+                    details,
+                    if preview.attempt > 1 {
+                        "Дерево изменилось. Повторная проверка…"
+                    } else {
+                        "Проверка размеров. Пока видны предварительные данные."
+                    },
+                    muted,
+                    14,
+                    false,
+                );
+            }
             self.text(hint, "Esc отменить     ·     T тема", muted, 14, false);
         } else if let Some(r) = report {
             let folder = r.current(v);
-            let line = if let Some(id) = r.child(v, v.row) {
+            if let Some(id) = r.child(v, v.row) {
                 let selected = &r.snapshot.folders()[id];
-                let count = folder.children().len();
-                let mut line = format!(
+                let line = format_args!(
                     "{} из {}  ·  {} Б  ·  Файлов {}",
                     v.row + 1,
-                    count,
+                    folder.children().len(),
                     selected.total(),
                     selected.files()
                 );
                 if v.folder.is_some() {
-                    line.push_str(&format!(
-                        "  ·  Здесь {}",
-                        format_bytes(folder.direct(), Language::Ru)
-                    ));
+                    self.text(
+                        details,
+                        format_args!(
+                            "{line}  ·  Здесь {}",
+                            ByteSize(folder.direct(), Language::Ru)
+                        ),
+                        muted,
+                        14,
+                        false,
+                    );
+                } else {
+                    self.text(details, line, muted, 14, false);
                 }
-                line
             } else {
-                format!(
-                    "В этой папке  ·  {} Б  ·  Файлов {}",
-                    folder.direct(),
-                    folder.files()
-                )
-            };
-            self.text(details, &line, muted, 14, false);
+                self.text(
+                    details,
+                    format_args!(
+                        "В этой папке  ·  {} Б  ·  Файлов {}",
+                        folder.direct(),
+                        folder.files()
+                    ),
+                    muted,
+                    14,
+                    false,
+                );
+            }
             self.text(
                 hint,
                 "Enter открыть   ·   Backspace назад   ·   S размер   ·   F5 обновить",
@@ -580,32 +667,62 @@ impl Canvas {
     }
 }
 
+// Limit the transient bitmap to one million 32-bit pixels. At larger
+// scales draw straight into the paint DC without a second full-size surface.
+fn can_buffer(bounds: RECT) -> bool {
+    bounds.right > 0
+        && bounds.bottom > 0
+        && i64::from(bounds.right) * i64::from(bounds.bottom) <= 1024 * 1024
+}
+fn render(dc: HDC, bounds: RECT, dpi: i32, view: View) -> bool {
+    let Some(canvas) = Canvas::new(dc, dpi) else {
+        return false;
+    };
+    canvas.draw(bounds, view);
+    !canvas.failed.get()
+}
+
+fn present(dc: HDC, bounds: RECT, dpi: i32, view: View, copy: impl FnOnce(HDC) -> bool) {
+    // SAFETY: only private objects are selected into the temporary DC.
+    // Always release it before deleting the bitmap or retrying without it.
+    unsafe {
+        if can_buffer(bounds) {
+            let buffer = CreateCompatibleDC(Some(dc));
+            if !buffer.is_invalid() {
+                let bitmap = CreateCompatibleBitmap(dc, bounds.right, bounds.bottom);
+                let shown = !bitmap.is_invalid()
+                    && !SelectObject(buffer, bitmap.into()).is_invalid()
+                    && render(buffer, bounds, dpi, view)
+                    && copy(buffer);
+                let _ = DeleteDC(buffer);
+                if !bitmap.is_invalid() {
+                    let _ = DeleteObject(bitmap.into());
+                }
+                if shown {
+                    return;
+                }
+            }
+        }
+        // A failed copy must not leave the previous numbers on the screen.
+        if !render(dc, bounds, dpi, view) {
+            FillRect(dc, &bounds, HBRUSH(GetStockObject(BLACK_BRUSH).0));
+        }
+    }
+}
+
 fn paint(h: HWND) {
-    // SAFETY: paint and offscreen resources are scoped to this message.
+    // SAFETY: both DCs stay live through BitBlt. Every BeginPaint is paired.
     unsafe {
         let mut ps = PAINTSTRUCT::default();
         let dc = BeginPaint(h, &mut ps);
-        if dc.is_invalid() {
-            return;
-        }
-        let mut r = RECT::default();
-        if GetClientRect(h, &mut r).is_ok() && r.right > 0 && r.bottom > 0 {
-            let buffer = CreateCompatibleDC(Some(dc));
-            let bitmap = CreateCompatibleBitmap(dc, r.right, r.bottom);
-            let dpi = GetDpiForWindow(h) as i32;
-            if !buffer.is_invalid() && !bitmap.is_invalid() {
-                let old = SelectObject(buffer, bitmap.into());
-                Canvas { dc: buffer, dpi }.draw(r, STATE.get());
-                let _ = BitBlt(dc, 0, 0, r.right, r.bottom, Some(buffer), 0, 0, SRCCOPY);
-                SelectObject(buffer, old);
+        if !dc.is_invalid() {
+            let mut r = RECT::default();
+            if GetClientRect(h, &mut r).is_ok() && r.right > 0 && r.bottom > 0 {
+                present(dc, r, GetDpiForWindow(h) as i32, STATE.get(), |buffer| {
+                    BitBlt(dc, 0, 0, r.right, r.bottom, Some(buffer), 0, 0, SRCCOPY).is_ok()
+                });
             } else {
-                Canvas { dc, dpi }.draw(r, STATE.get());
-            }
-            if !bitmap.is_invalid() {
-                let _ = DeleteObject(bitmap.into());
-            }
-            if !buffer.is_invalid() {
-                let _ = DeleteDC(buffer);
+                FillRect(dc, &ps.rcPaint, HBRUSH(GetStockObject(BLACK_BRUSH).0));
             }
         }
         let _ = EndPaint(h, &ps);

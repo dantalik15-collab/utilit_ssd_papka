@@ -125,7 +125,10 @@ fn native_report_paints_proportional_bars_on_memory_bitmap() {
         let mut pixels = std::ptr::null_mut();
         let bmp = CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut pixels, None, 0).unwrap();
         let previous = SelectObject(dc, bmp.into());
-        let canvas = Canvas { dc, dpi: 96 };
+        let selected =
+            || [OBJ_FONT, OBJ_PEN, OBJ_BRUSH, OBJ_BITMAP].map(|kind| GetCurrentObject(dc, kind));
+        let initial = selected();
+        let canvas = Canvas::new(dc, 96).unwrap();
         let mut actual = vec![];
         for light in [false, true] {
             let area = canvas.rect(0, 0, 600, 338);
@@ -172,6 +175,57 @@ fn native_report_paints_proportional_bars_on_memory_bitmap() {
                 actual.push(GetPixel(dc, x, y));
             }
         }
+        assert!(!canvas.failed.get());
+        assert_eq!(
+            canvas
+                .fonts
+                .iter()
+                .filter(|font| font.get().is_some())
+                .count(),
+            4
+        );
+        drop(canvas);
+        assert_eq!(selected(), initial);
+
+        // Force a failed transfer after a valid frame. The report must remove
+        // both old bars even if the second copy never reaches the destination.
+        reset_view();
+        let view = View {
+            report: true,
+            ..View::default()
+        };
+        let area = RECT {
+            right: 600,
+            bottom: 338,
+            ..RECT::default()
+        };
+        REPORT.with_borrow_mut(|current| *current = Some(Rc::new(r)));
+        let mut copied = false;
+        present(dc, area, 96, view, |src| {
+            copied = true;
+            BitBlt(dc, 0, 0, 600, 338, Some(src), 0, 0, SRCCOPY).is_ok()
+        });
+        assert!(copied);
+        assert_eq!(GetPixel(dc, 360, 127), color(0xce7485));
+        assert_eq!(GetPixel(dc, 360, 175), color(0xce7485));
+        reset_view();
+        NOTICE.with_borrow_mut(|n| {
+            *n = Some(Rc::new(Notice::stopped("tree membership changed").unwrap()))
+        });
+        let mut refused = false;
+        present(dc, area, 96, view, |_| {
+            refused = true;
+            false
+        });
+        assert!(refused);
+        assert_eq!(GetPixel(dc, 360, 127), color(0x30292f));
+        assert_eq!(GetPixel(dc, 360, 175), color(0x1d1c20));
+        assert_eq!(selected(), initial);
+        present(dc, area, 0, view, |_| panic!("invalid DPI reached copy"));
+        assert_eq!(GetPixel(dc, 360, 127), color(0));
+        assert_eq!(selected(), initial);
+        reset_view();
+        println!("LAB_PAINT fonts=4 restored=true refused_copy=true stale_bars=0");
         SelectObject(dc, previous);
         let _ = DeleteObject(bmp.into());
         let _ = DeleteDC(dc);
@@ -183,6 +237,58 @@ fn native_report_paints_proportional_bars_on_memory_bitmap() {
             ]
             .map(color)
         );
+    }
+}
+
+#[test]
+fn large_dpi_frames_draw_directly_and_restore_the_target() {
+    let bounds = |right, bottom| RECT {
+        right,
+        bottom,
+        ..RECT::default()
+    };
+    assert!(can_buffer(bounds(1024, 1024)));
+    assert!(!can_buffer(bounds(1024, 1025)));
+    assert!(!can_buffer(bounds(i32::MAX, i32::MAX)));
+    assert!(!can_buffer(bounds(0, 100)));
+    assert!(!can_buffer(bounds(100, -1)));
+    // SAFETY: the target is an in-memory bitmap owned by this test thread.
+    unsafe {
+        let dc = CreateCompatibleDC(None);
+        assert!(!dc.is_invalid());
+        let mut info = BITMAPINFO::default();
+        info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+        info.bmiHeader.biWidth = 1800;
+        info.bmiHeader.biHeight = -1014;
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 32;
+        let mut ptr = std::ptr::null_mut();
+        let bmp = CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut ptr, None, 0).unwrap();
+        let old = SelectObject(dc, bmp.into());
+        assert!(!old.is_invalid());
+        let font = GetCurrentObject(dc, OBJ_FONT);
+        for i in 0..32 {
+            let light = i % 2 == 0;
+            present(
+                dc,
+                bounds(1800, 1014),
+                288,
+                View {
+                    light,
+                    ..View::default()
+                },
+                |_| panic!("unexpected buffer"),
+            );
+            assert_eq!(
+                GetPixel(dc, 3 * 385, 3 * 127),
+                color(if light { 0x993f55 } else { 0xce7485 })
+            );
+            assert_eq!(GetCurrentObject(dc, OBJ_FONT), font);
+        }
+        SelectObject(dc, old);
+        assert!(DeleteObject(bmp.into()).as_bool());
+        assert!(DeleteDC(dc).as_bool());
+        println!("LAB_PAINT dpi=288 frames=32 extra_bitmaps=0");
     }
 }
 
