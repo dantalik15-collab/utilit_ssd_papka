@@ -5,6 +5,7 @@ use std::time::Duration;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Frame {
+    pub level: crate::lab::LabLevel,
     pub window: isize,
     pub pid: u32,
     pub born: u64,

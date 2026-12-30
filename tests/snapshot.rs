@@ -141,3 +141,29 @@ fn child_bars_use_all_pages_and_exclude_direct_files() {
         0
     );
 }
+
+#[test]
+fn repeated_names_keep_independent_depth_and_totals_on_return() {
+    let mut b = Builder::lab();
+    let mut parent = 2;
+    let mut path = vec![0, 2];
+    for depth in 1..=20 {
+        let dirs = folder_meter::binding::NAMES.map(|s| b.enter(parent, &name(s)).unwrap());
+        if depth == 1 {
+            b.add_file(dirs[2], 131_072).unwrap();
+        }
+        parent = dirs[1];
+        path.push(parent);
+    }
+    let snapshot = b.finish(rows(0, 131_072)).unwrap();
+    let folders = snapshot.folders();
+    assert_eq!(folders[0].depth(), 0);
+    for (depth, &id) in path.iter().enumerate().skip(1).rev() {
+        let node = &folders[id];
+        assert_eq!(node.depth() as usize, depth);
+        assert_eq!(node.name(), "FM-Dis");
+        assert_eq!(node.parent(), Some((path[depth - 1], 1)));
+        assert_eq!(node.total(), if depth == 1 { 131_072 } else { 0 });
+    }
+    assert_eq!(snapshot.child_bar(2, 2, 112).unwrap().pixels, 112);
+}

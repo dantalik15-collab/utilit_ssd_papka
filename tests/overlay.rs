@@ -12,6 +12,7 @@ fn frame() -> Frame {
         bottom: 400,
     };
     Frame {
+        level: folder_meter::lab::LabLevel::ROOT,
         window: 1,
         pid: 2,
         born: 3,
@@ -132,4 +133,27 @@ fn refresh_adapts_to_delay_without_extending_expiry() {
     assert!(refresh_after(ms(25)) > ms(330));
     assert!(refresh_after(ms(160)) < ms(330));
     assert_eq!(refresh_after(Duration::MAX), ms(250));
+}
+
+#[test]
+fn late_reply_cannot_transfer_bars_to_a_parent_or_child() {
+    use folder_meter::lab::{LAST_LEVEL, LabLevel};
+    let mut before = frame();
+    for i in 0..=LAST_LEVEL {
+        before.level = LabLevel::new(i).unwrap();
+        for j in 0..=LAST_LEVEL {
+            let after = Frame {
+                level: LabLevel::new(j).unwrap(),
+                ..before
+            };
+            let result = renew(
+                &before,
+                &after,
+                Duration::ZERO,
+                Duration::from_millis(210),
+                Duration::from_millis(220),
+            );
+            assert_eq!(result.is_ok(), i == j);
+        }
+    }
 }

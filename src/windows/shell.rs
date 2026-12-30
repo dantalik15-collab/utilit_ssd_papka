@@ -1,7 +1,10 @@
 //! One synchronous STA sample. No subscriptions, interface pointers or PIDLs
 //! cross the apartment boundary. Only a single isolated Explorer view is allowed.
 use crate::common::Check;
-use folder_meter::binding::{Bounds, NAMES, Shell};
+use folder_meter::{
+    binding::{Bounds, NAMES, Shell},
+    lab::LabLevel,
+};
 use windows::{
     Win32::{
         Foundation::*,
@@ -17,7 +20,6 @@ use windows::{
     core::Interface,
 };
 
-const LAB: &str = r"D:\FolderMeterLab";
 struct Pidl(*mut ITEMIDLIST);
 impl Pidl {
     fn new(raw: *mut ITEMIDLIST) -> Check<Self> {
@@ -46,7 +48,7 @@ impl Drop for Pidl {
     }
 }
 
-fn read(top: HWND, pid: u32, overlay: bool) -> Check<Shell> {
+fn read(top: HWND, pid: u32, overlay: bool, level: LabLevel) -> Check<Shell> {
     // SAFETY: STA initialized by the caller. All COM objects are local and
     // dropped before CoUninitialize. No strings from UIA are used as paths.
     unsafe {
@@ -64,14 +66,14 @@ fn read(top: HWND, pid: u32, overlay: bool) -> Check<Shell> {
         {
             return Err("Shell/foreground mismatch");
         }
-        let url = browser.LocationURL().map_err(|_| "location")?;
-        if !url
-            .iter()
-            .copied()
-            .eq("file:///D:/FolderMeterLab".encode_utf16())
-        {
-            return Err("unexpected lab location");
-        }
+        let check_location = || {
+            let url = browser.LocationURL().map_err(|_| "location")?;
+            if !level.url_matches(&url) {
+                return Err("unexpected lab location");
+            }
+            Ok(())
+        };
+        check_location()?;
         let services: IServiceProvider = dispatch.cast().map_err(|_| "Shell services")?;
         let host: IShellBrowser = services
             .QueryService(&SID_STopLevelBrowser)
@@ -105,7 +107,7 @@ fn read(top: HWND, pid: u32, overlay: bool) -> Check<Shell> {
         }
         let folder: IPersistFolder2 = view.GetFolder().map_err(|_| "folder identity")?;
         let parent = Pidl::new(folder.GetCurFolder().map_err(|_| "current folder")?)?;
-        if parent.path()? != LAB {
+        if !level.parent_matches(&parent.path()?) {
             return Err("wrong parent PIDL");
         }
         let columns: IColumnManager = active.cast().map_err(|_| "column manager")?;
@@ -134,15 +136,7 @@ fn read(top: HWND, pid: u32, overlay: bool) -> Check<Shell> {
         for i in 0..3 {
             let item = Pidl::new(view.Item(i).map_err(|_| "child PIDL")?)?;
             let absolute = Pidl::new(ILCombine(Some(parent.0), Some(item.0)))?;
-            let path = absolute.path()?;
-            let leaf = path
-                .strip_prefix(LAB)
-                .and_then(|tail| tail.strip_prefix('\\'))
-                .ok_or("unexpected parent PIDL")?;
-            let slot = NAMES
-                .iter()
-                .position(|name| *name == leaf)
-                .ok_or("unexpected child PIDL")?;
+            let slot = level.child_slot(&absolute.path()?)?;
             if seen[slot] {
                 return Err("duplicate child PIDL");
             }
@@ -172,7 +166,16 @@ fn read(top: HWND, pid: u32, overlay: bool) -> Check<Shell> {
         {
             return Err("view changed");
         }
+        // The same view HWND may host a different folder after navigation.
+        // Re-read both the URL and the absolute PIDL from the current view.
+        check_location()?;
+        let current: IPersistFolder2 = view.GetFolder().map_err(|_| "recheck folder")?;
+        let end = Pidl::new(current.GetCurFolder().map_err(|_| "recheck parent")?)?;
+        if !level.parent_matches(&end.path()?) {
+            return Err("lab parent changed");
+        }
         Ok(Shell {
+            level,
             view: child.0 as isize,
             bounds,
             columns: n,
@@ -189,13 +192,13 @@ pub struct Worker {
     response: Receiver<Check<Shell>>,
 }
 impl Worker {
-    pub fn new() -> Check<Self> {
+    pub fn new(level: LabLevel) -> Check<Self> {
         let (request, work) = sync_channel::<(isize, u32, bool)>(1);
         let (reply, response) = sync_channel(1);
         std::thread::Builder::new()
             .spawn(move || {
                 while let Ok((hwnd, pid, overlay)) = work.recv() {
-                    if reply.send(sample(hwnd, pid, overlay)).is_err() {
+                    if reply.send(sample(hwnd, pid, overlay, level)).is_err() {
                         break;
                     }
                 }
@@ -213,7 +216,7 @@ impl Worker {
     }
 }
 
-fn sample(hwnd: isize, pid: u32, overlay: bool) -> Check<Shell> {
+fn sample(hwnd: isize, pid: u32, overlay: bool, level: LabLevel) -> Check<Shell> {
     // SAFETY: dedicated worker, balanced per-request initialization.
     unsafe {
         if SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
@@ -225,7 +228,7 @@ fn sample(hwnd: isize, pid: u32, overlay: bool) -> Check<Shell> {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED)
             .ok()
             .map_err(|_| "STA initialization")?;
-        let result = read(HWND(hwnd as *mut _), pid, overlay);
+        let result = read(HWND(hwnd as *mut _), pid, overlay, level);
         CoUninitialize();
         result
     }

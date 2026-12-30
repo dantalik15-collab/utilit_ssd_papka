@@ -245,6 +245,18 @@ impl Report {
                     v.row = self.position(*v, row);
                 }
             }
+            72 => {
+                // H: return to the original branch without sorting every ancestor.
+                let mut ancestor = dir;
+                while let Some((parent, slot)) = ancestor.parent() {
+                    if parent == 0 {
+                        v.folder = None;
+                        v.row = self.position(*v, slot);
+                        break;
+                    }
+                    ancestor = &self.snapshot.folders()[parent];
+                }
+            }
             83 => {
                 let selected = self.slot(*v, v.row);
                 v.largest_first = !v.largest_first;
@@ -466,17 +478,21 @@ impl Canvas {
             13,
             true,
         );
-        self.text(
-            rect(28, 60, 270, 30),
-            if v.folder.is_some() {
-                "‹  Назад"
-            } else {
-                "Имя"
-            },
-            muted,
-            14,
-            false,
-        );
+        if v.folder.is_some() {
+            self.text(rect(28, 60, 85, 30), "‹  Назад", muted, 14, false);
+            if let Some(report) = report {
+                self.text(rect(124, 60, 104, 30), "К корню (H)", fg, 14, false);
+                self.text(
+                    rect(230, 60, 100, 30),
+                    format_args!("Уровень {}", report.current(v).depth()),
+                    muted,
+                    14,
+                    false,
+                );
+            }
+        } else {
+            self.text(rect(28, 60, 270, 30), "Имя", muted, 14, false);
+        }
         self.text(
             rect(332, 60, 240, 30),
             if v.largest_first {
@@ -788,6 +804,12 @@ unsafe extern "system" fn procedure(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> 
                 if msg == WM_LBUTTONDBLCLK {
                     key = 13;
                 }
+            } else if (60..90).contains(&y)
+                && (124..228).contains(&x)
+                && v.report
+                && v.folder.is_some()
+            {
+                key = 72;
             } else if (60..90).contains(&y)
                 && (332..572).contains(&x)
                 && v.report

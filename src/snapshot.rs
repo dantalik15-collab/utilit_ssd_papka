@@ -16,10 +16,11 @@ pub struct Folder {
     direct: u128,
     total: u128,
     files: u32,
+    depth: u32,
 }
 
 impl Folder {
-    fn new(name: String, parent: Option<(usize, usize)>) -> Self {
+    fn new(name: String, parent: Option<(usize, usize)>, depth: u32) -> Self {
         Self {
             name,
             parent,
@@ -27,10 +28,15 @@ impl Folder {
             direct: 0,
             total: 0,
             files: 0,
+            depth,
         }
     }
     pub fn name(&self) -> &str {
         &self.name
+    }
+    /// Zero is the report root. No parent walk is needed during painting.
+    pub fn depth(&self) -> u32 {
+        self.depth
     }
     pub fn total(&self) -> u128 {
         self.total
@@ -82,10 +88,10 @@ impl Snapshot {
 pub struct Builder(Vec<Folder>);
 impl Builder {
     pub fn lab() -> Self {
-        let mut folders = vec![Folder::new("FolderMeterLab".into(), None)];
+        let mut folders = vec![Folder::new("FolderMeterLab".into(), None, 0)];
         for (i, name) in NAMES.into_iter().enumerate() {
             folders[0].children.push(i + 1);
-            folders.push(Folder::new(name.into(), Some((0, i))));
+            folders.push(Folder::new(name.into(), Some((0, i)), 1));
         }
         Self(folders)
     }
@@ -102,10 +108,12 @@ impl Builder {
             return Err("unsupported display characters");
         }
         let index = self.0.len();
-        let children = &mut self.0.get_mut(parent).ok_or("snapshot parent")?.children;
-        let row = children.len();
-        children.push(index);
-        self.0.push(Folder::new(name, Some((parent, row))));
+        let node = self.0.get_mut(parent).ok_or("snapshot parent")?;
+        // Every parent precedes its child and MAX_FOLDERS bounds the depth.
+        let depth = node.depth + 1;
+        let row = node.children.len();
+        node.children.push(index);
+        self.0.push(Folder::new(name, Some((parent, row)), depth));
         Ok(index)
     }
 

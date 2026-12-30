@@ -10,6 +10,7 @@ fn rect(left: i32, top: i32, right: i32, bottom: i32) -> Bounds {
 }
 fn fixture() -> (Shell, Layout) {
     let s = Shell {
+        level: folder_meter::lab::LabLevel::ROOT,
         view: 3,
         bounds: rect(-200, -20, 0, 100),
         columns: 2,
@@ -289,4 +290,27 @@ fn full_header_budget_checks_the_last_cell() {
     assert!(bind(&shell, &layout).is_ok());
     layout.rows[2].sizes[0].id = layout.headers[31].id;
     assert_eq!(bind(&shell, &layout), Err("ambiguous RuntimeId"));
+}
+
+#[test]
+fn different_parents_cannot_share_a_trial_even_with_identical_rows() {
+    use folder_meter::lab::{LAST_LEVEL, LabLevel};
+    let (mut shell, layout) = fixture();
+    for depth in 0..=LAST_LEVEL {
+        shell.level = LabLevel::new(depth).unwrap();
+        for other in 0..=LAST_LEVEL {
+            if other == depth {
+                continue;
+            }
+            let mut next = shell.clone();
+            next.level = LabLevel::new(other).unwrap();
+            assert!(confirm(&shell, &next, &layout, &layout, Duration::ZERO).is_err());
+            let mut trial = Trial::default();
+            let mut accept =
+                |s: &Shell| trial.accept(s.clone(), s, layout.clone(), &layout, Duration::ZERO);
+            assert!(accept(&shell).is_ok());
+            assert!(accept(&next).is_err());
+            assert_eq!(accept(&shell), Err("view revoked"));
+        }
+    }
 }

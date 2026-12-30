@@ -420,3 +420,44 @@ fn report_sorts_only_the_current_level_and_reuses_it_until_refresh() {
         report.snapshot.folders().len() - 1
     );
 }
+
+#[test]
+fn root_shortcut_restores_sorted_branch_without_sorting_ancestors() {
+    let mut b = Builder::lab();
+    let mut id = 2;
+    for _ in 1..20 {
+        id = b
+            .enter(id, &"FM-Dis".encode_utf16().collect::<Vec<_>>())
+            .unwrap();
+    }
+    b.add_file(id, 16384).unwrap();
+    let r = Report::new(b.finish(complete([0, 16384, 0])).unwrap()).unwrap();
+    let mut v = View {
+        report: true,
+        row: 1,
+        ..View::default()
+    };
+    for depth in 1..=20 {
+        r.input(&mut v, 13);
+        assert_eq!(r.current(v).depth(), depth);
+    }
+    r.input(&mut v, 83);
+    r.input(&mut v, 72);
+    assert_eq!(v.folder, None);
+    assert!(v.largest_first);
+    assert_eq!(v.row, 0);
+    assert_eq!(r.child(v, v.row), Some(2));
+    assert_eq!(r.current(v).depth(), 0);
+    assert!(
+        r.by_size
+            .iter()
+            .enumerate()
+            .all(|(i, cell)| i == 0 || i == id || cell.get().is_none())
+    );
+    r.input(&mut v, 72);
+    assert_eq!(r.child(v, v.row), Some(2));
+    r.input(&mut v, 13);
+    assert_eq!(r.current(v).depth(), 1);
+    r.input(&mut v, 8);
+    assert_eq!(r.child(v, v.row), Some(2));
+}

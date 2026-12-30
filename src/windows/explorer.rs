@@ -6,6 +6,7 @@ pub use folder_meter::binding::NAMES;
 use folder_meter::binding::{
     self, Bounds, Header, Layout, MAX_RUNTIME_WORDS, Row, RuntimeId, SizeCell,
 };
+use folder_meter::lab::LabLevel;
 use std::time::{Duration, Instant};
 use windows::{
     Win32::{
@@ -109,7 +110,7 @@ pub fn pin_process(pid: u32, born: u64) -> Check<Owned> {
     }
     Ok(process)
 }
-fn foreground() -> Check<(Target, Owned)> {
+fn foreground(level: LabLevel) -> Check<(Target, Owned)> {
     // SAFETY: synchronous window queries into local buffers. Keep a process
     // handle while checking its image. No window messages are sent by us.
     unsafe {
@@ -148,10 +149,7 @@ fn foreground() -> Check<(Target, Owned)> {
         }
         let n = GetWindowTextW(h, &mut buf) as usize;
         let title = String::from_utf16(&buf[..n]).map_err(|_| "caption")?;
-        if !matches!(
-            title.as_str(),
-            "FolderMeterLab" | "FolderMeterLab - File Explorer" | "FolderMeterLab - Проводник"
-        ) {
+        if !level.title_matches(&title) {
             return Err("lab title required");
         }
         let mut bounds = RECT::default();
@@ -301,6 +299,7 @@ impl Query {
 }
 
 pub struct Reader {
+    level: LabLevel,
     headers: Query,
     rows: Query,
     api: IUIAutomation2,
@@ -311,7 +310,7 @@ pub struct Reader {
     _guard: Apartment,
 }
 impl Reader {
-    pub fn new() -> Check<Self> {
+    pub fn new(level: LabLevel) -> Check<Self> {
         // SAFETY: separate MTA thread. COM interfaces drop before the guard.
         unsafe {
             if SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
@@ -339,7 +338,8 @@ impl Reader {
             headers: Query::new(&api, UIA_HeaderItemControlTypeId, false)?,
             rows: Query::new(&api, UIA_ListItemControlTypeId, true)?,
             api,
-            shell: shell::Worker::new()?,
+            level,
+            shell: shell::Worker::new(level)?,
             device: None,
             trial: binding::Trial::default(),
             _guard,
@@ -396,7 +396,7 @@ impl Reader {
 
     pub fn capture(&mut self, overlay: bool) -> Check<folder_meter::overlay::Frame> {
         let started = Instant::now();
-        let (initial, _process) = foreground()?;
+        let (initial, _process) = foreground(self.level)?;
         let target = match self.device {
             Some(original) => {
                 volume::verify(original)?;
@@ -405,7 +405,7 @@ impl Reader {
             None => volume::device()?,
         };
         let check = || -> Check<()> {
-            if started.elapsed() >= binding::MAX_AGE || foreground()?.0 != initial {
+            if started.elapsed() >= binding::MAX_AGE || foreground(self.level)?.0 != initial {
                 return Err("foreground changed or geometry expired");
             }
             volume::verify(target)
@@ -438,6 +438,7 @@ impl Reader {
             bottom,
         } = initial.rect;
         Ok(folder_meter::overlay::Frame {
+            level: last.level,
             window: initial.window.0 as isize,
             pid: initial.pid,
             born: initial.born,
@@ -454,11 +455,11 @@ impl Reader {
         })
     }
 }
-pub fn measure() -> Check<([Bounds; 3], Duration)> {
+pub fn measure(level: LabLevel) -> Check<([Bounds; 3], Duration)> {
     // Exercise a renewal without creating a popup. Reject different geometry
     // or a new process even when both individual captures look consistent.
     let clock = Instant::now();
-    let mut reader = Reader::new()?;
+    let mut reader = Reader::new(level)?;
     let first = reader.capture(false)?;
     let process = pin_process(first.pid, first.born)?;
     let second_start = clock.elapsed();
@@ -507,7 +508,7 @@ mod tests {
     fn native_ui_automation_queries_initialize_and_release() {
         // No Explorer window, search or user interaction.
         for _ in 0..2 {
-            let _reader = super::Reader::new().unwrap();
+            let _reader = super::Reader::new(LabLevel::ROOT).unwrap();
         }
     }
 }

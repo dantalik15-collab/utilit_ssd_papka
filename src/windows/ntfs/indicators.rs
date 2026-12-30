@@ -58,6 +58,7 @@ fn layout(order: [usize; 3]) -> (Shell, Layout) {
     ];
     (
         Shell {
+            level: folder_meter::lab::LabLevel::ROOT,
             view: 2,
             bounds: area,
             columns: 2,
@@ -75,6 +76,9 @@ fn paint_live(
     light: bool,
     inspect: impl FnOnce(&[u32], folder_meter::overlay::Plan),
 ) -> Check<()> {
+    if frame.level != folder_meter::lab::LabLevel::ROOT {
+        return Err("wrong measurement parent");
+    }
     let rows = s.cached()?.ok_or("no complete result")?;
     let mut sizes = [0; 3];
     for (i, row) in rows.iter().enumerate() {
@@ -160,6 +164,7 @@ fn measured_bars_follow_identity_and_stop_after_mutation_or_cancel() {
             .accept(shell.clone(), &shell, ui.clone(), &ui, Duration::ZERO)
             .unwrap();
         let frame = ViewFrame {
+            level: folder_meter::lab::LabLevel::ROOT,
             window: 1,
             pid: 1,
             born: 1,
@@ -200,6 +205,16 @@ fn measured_bars_follow_identity_and_stop_after_mutation_or_cancel() {
         last = Some(frame);
     }
     let frame = last.unwrap();
+    let child = ViewFrame {
+        level: folder_meter::lab::LabLevel::new(1).unwrap(),
+        ..frame
+    };
+    assert_eq!(
+        paint_live(&mut session, &child, false, |_, _| panic!(
+            "root sizes in child"
+        )),
+        Err("wrong measurement parent")
+    );
     let mut writer = fs::OpenOptions::new().append(true).open(path).unwrap();
     writer.write_all(&[1; 8192]).unwrap();
     drop(writer);

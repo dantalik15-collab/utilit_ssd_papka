@@ -28,6 +28,7 @@ impl Bounds {
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Shell {
+    pub level: crate::lab::LabLevel,
     pub view: isize,
     pub bounds: Bounds,
     pub columns: usize,

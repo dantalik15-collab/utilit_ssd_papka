@@ -4,6 +4,7 @@
 
 pub mod binding;
 pub mod cpu;
+pub mod lab;
 pub mod label;
 pub mod overlay;
 pub mod progress;

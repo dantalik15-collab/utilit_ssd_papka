@@ -11,7 +11,7 @@ fn paint(
     light: bool,
     submit: impl FnOnce(HDC, Plan, &[u32]) -> Check<()>,
 ) -> Check<()> {
-    raster::paint(frame, light, [8u128 << 30, 2 << 30, 0], submit)
+    raster::paint(frame, light, frame.level.examples(), submit)
 }
 
 pub fn prepare(window: HWND, frame: &Frame, light: bool) -> Check<folder_meter::binding::Bounds> {
@@ -64,6 +64,7 @@ mod tests {
             bottom: 120,
         };
         let f = Frame {
+            level: folder_meter::lab::LabLevel::ROOT,
             window: 1,
             pid: 1,
             born: 1,
@@ -147,7 +148,8 @@ mod tests {
                     }],
                 });
             }
-            let shell = Shell {
+            let mut shell = Shell {
+                level: folder_meter::lab::LabLevel::ROOT,
                 view: 2,
                 bounds: area,
                 columns: 2,
@@ -178,37 +180,46 @@ mod tests {
                     ],
                     rows: provider.map(|i| slots[i].clone()).into(),
                 };
-                let cells = confirm(&shell, &shell, &layout, &layout, Duration::ZERO).unwrap();
-                let frame = Frame {
-                    window: 1,
-                    pid: 1,
-                    born: 1,
-                    view: 2,
-                    rect: area,
-                    viewport: area,
-                    dpi: 96,
-                    cells,
-                };
-                for light in [false, true] {
-                    paint(&frame, light, |_, p, px| {
-                        let fill = if light { 0xff993f55 } else { 0xffce7485 };
-                        let track = if light { 0xfff0dfe3 } else { 0xff49343b };
-                        for (row, id) in physical.into_iter().enumerate() {
-                            let start = (40 * row + 20) * p.width as usize + p.padding as usize;
-                            // Independent expectations for 8 / 2 / 0 GiB at 112 px.
-                            for x in 3..109 {
-                                assert_eq!(
-                                    px[start + x],
-                                    if x < [90, 22, 0][id] { fill } else { track }
-                                );
+                for (depth, expected) in [
+                    (0, [90, 22, 0]),
+                    (1, [0, 56, 56]),
+                    (2, [56, 56, 0]),
+                    (20, [56, 56, 0]),
+                ] {
+                    shell.level = folder_meter::lab::LabLevel::new(depth).unwrap();
+                    let cells = confirm(&shell, &shell, &layout, &layout, Duration::ZERO).unwrap();
+                    let frame = Frame {
+                        level: shell.level,
+                        window: 1,
+                        pid: 1,
+                        born: 1,
+                        view: 2,
+                        rect: area,
+                        viewport: area,
+                        dpi: 96,
+                        cells,
+                    };
+                    for light in [false, true] {
+                        paint(&frame, light, |_, p, px| {
+                            let fill = if light { 0xff993f55 } else { 0xffce7485 };
+                            let track = if light { 0xfff0dfe3 } else { 0xff49343b };
+                            for (row, id) in physical.into_iter().enumerate() {
+                                let start = (40 * row + 20) * p.width as usize + p.padding as usize;
+                                // Independent per-level expectations for a 112 px track.
+                                for x in 3..109 {
+                                    assert_eq!(
+                                        px[start + x],
+                                        if x < expected[id] { fill } else { track }
+                                    );
+                                }
                             }
-                        }
-                        Ok(())
-                    })
-                    .unwrap();
+                            Ok(())
+                        })
+                        .unwrap();
+                    }
                 }
             }
         }
-        println!("LAB_BINDING rendered=72 rows=216");
+        println!("LAB_BINDING levels=4 rendered=288 rows=864");
     }
 }

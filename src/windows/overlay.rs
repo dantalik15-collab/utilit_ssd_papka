@@ -6,6 +6,7 @@ use crate::{
 };
 use folder_meter::{
     binding::{Bounds, MAX_AGE},
+    lab::LabLevel,
     overlay::{Frame, refresh_after, renew},
 };
 use std::{
@@ -292,23 +293,24 @@ struct Timing {
     confirmed: usize,
     slowest: Duration,
 }
-pub fn run(light: bool) -> Check<()> {
+pub fn run(light: bool, level: LabLevel) -> Check<()> {
     let mut timing = Timing::default();
-    let result = trial(light, &mut timing);
+    let result = trial(light, level, &mut timing);
     // Do not block on console output until after the layer has been destroyed.
     if let Some(first) = timing.first_show {
         println!(
-            "LAB_OVERLAY first_show_us={} confirmations={} slowest_confirmation_us={}",
+            "LAB_OVERLAY first_show_us={} confirmations={} slowest_confirmation_us={} depth={}",
             first.as_micros(),
             timing.confirmed,
-            timing.slowest.as_micros()
+            timing.slowest.as_micros(),
+            level.depth()
         );
     } else {
-        println!("LAB_OVERLAY no_show");
+        println!("LAB_OVERLAY no_show depth={}", level.depth());
     }
     result
 }
-fn trial(light: bool, timing: &mut Timing) -> Check<()> {
+fn trial(light: bool, level: LabLevel, timing: &mut Timing) -> Check<()> {
     common::ordinary_user()?;
     unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) }
         .map_err(|_| "DPI")?;
@@ -320,7 +322,7 @@ fn trial(light: bool, timing: &mut Timing) -> Check<()> {
     let wake = Arc::clone(&ready);
     std::thread::Builder::new()
         .spawn(move || {
-            let mut reader = match explorer::Reader::new() {
+            let mut reader = match explorer::Reader::new(level) {
                 Ok(reader) => reader,
                 Err(reason) => {
                     let _ = answer.send(Err(reason));
@@ -481,6 +483,7 @@ mod tests {
                 bottom: 130,
             };
             let f = Frame {
+                level: folder_meter::lab::LabLevel::ROOT,
                 window: 1,
                 pid: 1,
                 born: 1,
