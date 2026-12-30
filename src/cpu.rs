@@ -18,8 +18,8 @@ impl Default for Budget {
 
 impl Budget {
     /// Pass actual elapsed wall and process CPU times, including any previous
-    /// wait. Never assume that the requested delay elapsed. Bound both the
-    /// debt and each wait so cancellation still gets regular checkpoints.
+    /// wait. Never assume that the requested delay elapsed. Bound the debt to
+    /// 50 ms of CPU. The worker splits long waits for cancellation checks.
     pub fn charge(&mut self, wall: Duration, cpu: Duration) -> Duration {
         let earned = wall.as_micros() as i128 * SHARE / 100;
         self.balance_us =
@@ -28,7 +28,7 @@ impl Budget {
             return Duration::ZERO;
         }
         let ms = (self.balance_us as u64 * 100).div_ceil(SHARE as u64 * 1000);
-        Duration::from_millis(ms.min(25))
+        Duration::from_millis(ms)
     }
 }
 
@@ -60,11 +60,11 @@ mod tests {
         budget.charge(Duration::MAX, Duration::ZERO);
         assert_eq!(
             budget.charge(Duration::from_secs(1), Duration::from_secs(1)),
-            Duration::from_millis(25)
+            Duration::from_millis(72)
         );
         assert_eq!(
             budget.charge(Duration::ZERO, Duration::ZERO),
-            Duration::from_millis(25)
+            Duration::from_millis(72)
         );
         assert!(
             budget
@@ -75,12 +75,16 @@ mod tests {
 
     #[test]
     fn continuous_work_stays_in_budget_with_coarse_cpu_accounting() {
-        for tick in [1u64, 15_625] {
+        for (work, tick) in [
+            (20_000, 1u64),
+            (20_000, 15_625),
+            (100_000, 1),
+            (100_000, 15_625),
+        ] {
             let mut budget = Budget::default();
             let (mut wall, mut used, mut prior) = (0u64, 0u64, 0u64);
             let mut wait = 0;
             while wall < 60_000_000 {
-                let work = 20_000;
                 wall += work + wait;
                 used += work;
                 let measured = used / tick * tick;
@@ -90,7 +94,7 @@ mod tests {
                 );
                 prior = measured;
                 wait = pause.as_micros() as u64;
-                assert!(wait <= 25_000);
+                assert!(wait <= 72_000);
             }
             assert!((41_000_000..=43_000_000).contains(&used), "{used}");
         }

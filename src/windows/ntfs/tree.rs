@@ -172,7 +172,15 @@ impl Branch {
         // releases its lock first. Always revalidate identities after waiting.
         let delay = super::load::delay()?;
         if !delay.is_zero() {
-            s.watch.wait(delay.as_millis() as u32)?;
+            // A costly page may need more than one 25 ms cancellation slice.
+            // Count time actually spent waiting, including late wakeups.
+            let started = Instant::now();
+            let mut left = delay;
+            while left >= Duration::from_millis(1) {
+                check_cancelled(s.stop)?;
+                s.watch.wait(left.as_millis().min(25) as u32)?;
+                left = delay.saturating_sub(started.elapsed());
+            }
         }
         s.boundary()?;
         for ancestor in &self.stack {
