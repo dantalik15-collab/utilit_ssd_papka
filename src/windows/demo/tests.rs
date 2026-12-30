@@ -68,7 +68,7 @@ fn report_sort_preserves_identity_on_ties_back_and_page_change() {
 #[test]
 fn native_report_worker_wakes_window_and_refresh_clears_all_old_state() {
     use windows::Win32::System::Threading::WaitForSingleObject;
-    let mut active = Active::start(|emit, _| {
+    let mut active = Active::start(|emit, _, _| {
         let rows = complete([0, 0, 0]);
         for i in [2, 0, 1] {
             emit(Some((i, rows[i])));
@@ -87,6 +87,7 @@ fn native_report_worker_wakes_window_and_refresh_clears_all_old_state() {
     REPORT.with_borrow_mut(|r| *r = Some(Rc::new(Report::new(snapshot).unwrap())));
     PREVIEW.set(Preview {
         attempt: 3,
+        visited: 8192,
         rows: [Size::Complete(100); 3],
     });
     STATE.set(View {
@@ -195,6 +196,7 @@ fn native_cancel_while_worker_is_blocked() {
     fn stalled(
         _: &mut dyn FnMut(folder_meter::progress::Change),
         stop: &AtomicBool,
+        _: &mut dyn FnMut(u32),
     ) -> folder_meter::binding::Check<folder_meter::snapshot::Outcome> {
         let start = Instant::now();
         while !stop.load(Ordering::Acquire) && start.elapsed() < Duration::from_secs(3) {

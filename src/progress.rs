@@ -16,10 +16,28 @@ use std::time::{Duration, Instant};
 pub const ATTEMPTS: usize = 3;
 pub const TIMEOUT: Duration = Duration::from_secs(15);
 pub type Change = Option<(usize, Reading)>;
-pub type Scan = fn(&mut dyn FnMut(Change), &AtomicBool) -> Check<Outcome>;
+pub type Scan = fn(&mut dyn FnMut(Change), &AtomicBool, &mut dyn FnMut(u32)) -> Check<Outcome>;
+
+const INTERVAL: Duration = Duration::from_millis(250);
+const COUNT_EVENTS: usize = (TIMEOUT.as_millis() / INTERVAL.as_millis()) as usize;
+// Include every possible count without displacing a row, reset or final result.
+const CAPACITY: usize = ATTEMPTS * 4 + COUNT_EVENTS;
+
+#[derive(Default)]
+struct Pace(Duration);
+impl Pace {
+    fn due(&mut self, elapsed: Duration) -> bool {
+        if elapsed >= TIMEOUT || elapsed.saturating_sub(self.0) < INTERVAL {
+            return false;
+        }
+        self.0 = elapsed;
+        true
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Preview {
+    pub visited: u32,
     pub rows: [Size; 3],
     pub attempt: usize,
 }
@@ -27,6 +45,7 @@ impl Default for Preview {
     fn default() -> Self {
         Self {
             rows: [Size::Pending; 3],
+            visited: 0,
             attempt: 1,
         }
     }
@@ -44,6 +63,7 @@ impl Preview {
                 return Err("retry budget exceeded");
             }
             self.attempt += 1;
+            self.visited = 0;
             self.rows.fill(Size::Pending);
         }
         Ok(())
@@ -58,6 +78,7 @@ impl Preview {
 }
 
 enum Event {
+    Visited(u32),
     Change(Change),
     Done(Check<Outcome>),
 }
@@ -82,8 +103,7 @@ impl Drop for Job {
 }
 impl Job {
     pub fn start(scan: Scan, wake: impl Fn() + Send + 'static) -> Check<Self> {
-        // Three rows per pass, one reset between passes and one final result.
-        let (send, incoming) = mpsc::sync_channel(ATTEMPTS * 4);
+        let (send, incoming) = mpsc::sync_channel(CAPACITY);
         let started = Instant::now();
         let cancelled = Arc::new(AtomicBool::new(false));
         let stop = Arc::clone(&cancelled);
@@ -94,7 +114,16 @@ impl Job {
                         wake();
                     }
                 };
-                let result = scan(&mut |change| notify(Event::Change(change)), &stop);
+                let mut pace = Pace::default();
+                let result = scan(
+                    &mut |change| notify(Event::Change(change)),
+                    &stop,
+                    &mut |count| {
+                        if pace.due(started.elapsed()) {
+                            notify(Event::Visited(count));
+                        }
+                    },
+                );
                 notify(Event::Done(result));
             })
             .map_err(|_| "report worker")?;
@@ -117,6 +146,13 @@ impl Job {
                 return Err("report timeout");
             }
             match self.incoming.try_recv() {
+                Ok(Event::Visited(count)) => {
+                    if count <= self.preview.visited || count > 3 * crate::scan::MAX_ENTRIES {
+                        return Err("invalid progress count");
+                    }
+                    self.preview.visited = count;
+                    changed = true;
+                }
                 Ok(Event::Change(change)) => {
                     self.preview.apply(change)?;
                     changed = true;
@@ -168,6 +204,66 @@ mod tests {
             },
         )
     }
+    #[test]
+    fn frequent_counts_leave_space_for_every_row_and_the_final_result() {
+        let mut pace = Pace::default();
+        let (send, _receive) = mpsc::sync_channel(CAPACITY);
+        let mut pulses = 0;
+        for ms in 0..=TIMEOUT.as_millis() as u64 + 1 {
+            if pace.due(Duration::from_millis(ms)) {
+                pulses += 1;
+                send.try_send(Event::Visited(pulses * 256)).unwrap();
+            }
+        }
+        assert_eq!(pulses as usize, COUNT_EVENTS - 1);
+        for pass in 0..ATTEMPTS {
+            if pass != 0 {
+                send.try_send(Event::Change(None)).unwrap();
+            }
+            for i in 0..3 {
+                send.try_send(Event::Change(Some((i, complete(0)))))
+                    .unwrap();
+            }
+        }
+        send.try_send(Event::Done(Builder::lab().finish_report([complete(0); 3])))
+            .unwrap();
+    }
+
+    #[test]
+    fn a_new_attempt_retracts_the_previous_count_and_all_sizes() {
+        let (send, mut job) = fixture();
+        send.send(Event::Visited(50_176)).unwrap();
+        send.send(Event::Change(Some((0, complete(100))))).unwrap();
+        let Update::Waiting(p) = job.poll().unwrap() else {
+            panic!()
+        };
+        assert_eq!(p.visited, 50_176);
+        assert_eq!(p.rows[1], Size::Pending);
+        send.send(Event::Change(None)).unwrap();
+        send.send(Event::Visited(256)).unwrap();
+        let Update::Waiting(p) = job.poll().unwrap() else {
+            panic!()
+        };
+        assert_eq!(p.attempt, 2);
+        assert_eq!(p.visited, 256);
+        assert_eq!(p.rows, [Size::Pending; 3]);
+    }
+
+    #[test]
+    fn counts_cannot_replace_the_final_rows_or_move_backwards() {
+        for bad in [0, 256, 512, 3 * crate::scan::MAX_ENTRIES + 1] {
+            let (send, mut job) = fixture();
+            send.send(Event::Visited(512)).unwrap();
+            send.send(Event::Visited(bad)).unwrap();
+            assert!(matches!(job.poll(), Err("invalid progress count")));
+        }
+        let (send, mut job) = fixture();
+        send.send(Event::Visited(101_000)).unwrap();
+        send.send(Event::Done(Builder::lab().finish_report([complete(0); 3])))
+            .unwrap();
+        assert!(matches!(job.poll(), Err("progress mismatch")));
+    }
+
     #[test]
     fn small_row_arrives_before_its_neighbours() {
         let (send, mut job) = fixture();
@@ -228,7 +324,7 @@ mod tests {
     fn all_attempts_fit_without_waiting_for_the_window() {
         let (done, wake) = mpsc::channel();
         let mut job = Job::start(
-            |emit, _| {
+            |emit, _, _| {
                 for n in [12, 7, 0] {
                     for i in 0..3 {
                         emit(Some((i, complete(n))));

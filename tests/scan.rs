@@ -317,3 +317,38 @@ fn paired_schedules_agree_across_mixed_levels() {
         }
     }
 }
+
+#[test]
+fn large_tree_finishes_but_an_over_limit_neighbour_cannot_be_cached() {
+    let mut left = [101_000, scan::MAX_ENTRIES + 1, 0];
+    let mut order = Vec::new();
+    let rows = scan::run::<3, ()>(
+        || Ok(()),
+        |slot| {
+            if left[slot] == 0 {
+                return Ok(End);
+            }
+            left[slot] -= 1;
+            if slot == 0 && left[slot] % 101 == 0 {
+                Ok(Enter)
+            } else {
+                Ok(Bytes(4096))
+            }
+        },
+        |slot, _| order.push(slot),
+    )
+    .unwrap();
+    assert_eq!(order, [2, 0, 1]);
+    assert_eq!(rows.map(|r| r.visited), [101_000, scan::MAX_ENTRIES, 0]);
+    assert_eq!(
+        rows.map(|r| r.size),
+        [
+            Size::Complete(100_000 * 4096),
+            Size::Limited,
+            Size::Complete(0)
+        ]
+    );
+    let mut cache = Cache::default();
+    cache.save(Duration::ZERO, rows);
+    assert!(cache.get(Duration::ZERO, true).is_none());
+}

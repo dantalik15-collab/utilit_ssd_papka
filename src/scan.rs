@@ -35,7 +35,7 @@ impl Default for Reading {
     }
 }
 
-pub const MAX_ENTRIES: u32 = 10_000;
+pub const MAX_ENTRIES: u32 = 131_072;
 pub const MAX_DEPTH: usize = 24;
 
 /// Only the lab comparison uses the previous schedule. Both use the same
@@ -104,7 +104,7 @@ pub fn run_with<const N: usize, E>(
                     row.visited += 1;
                     match step {
                         Step::Bytes(n) => {
-                            // The entry cap also bounds the sum below 2^78.
+                            // The entry cap also bounds the sum below 2^81.
                             bytes[index] += u128::from(n);
                         }
                         Step::Skip => row.skipped += 1,

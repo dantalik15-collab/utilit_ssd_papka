@@ -496,7 +496,14 @@ impl Canvas {
             self.text(hint, n.hint, muted, 14, false);
         } else if data.is_none() {
             let preview = PREVIEW.get();
-            let info = if preview.attempt > 1 {
+            let count;
+            let info = if preview.visited != 0 {
+                count = format!(
+                    "Обработано записей   ·   {}     Данные предварительные",
+                    preview.visited
+                );
+                &count
+            } else if preview.attempt > 1 {
                 "Дерево изменилось. Повторная проверка…"
             } else {
                 "Проверка размеров. Пока видны предварительные данные."

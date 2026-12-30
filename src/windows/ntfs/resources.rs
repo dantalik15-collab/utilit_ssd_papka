@@ -10,6 +10,21 @@ pub(super) fn isolated() -> bool {
     if std::env::var_os(CHILD).is_some() {
         return true;
     }
+    run_child("standard");
+    if std::env::var("FOLDER_METER_LARGE_TEST").as_deref() == Ok("1")
+        || (!cfg!(debug_assertions)
+            && std::env::var("FOLDER_METER_CHECK_RUNNER_VOLUME").as_deref() == Ok("1"))
+    {
+        run_child("large");
+    }
+    false
+}
+
+pub(super) fn large_child() -> bool {
+    std::env::var(CHILD).as_deref() == Ok("large")
+}
+
+fn run_child(mode: &str) {
     let output = std::process::Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
@@ -17,7 +32,7 @@ pub(super) fn isolated() -> bool {
             "--nocapture",
             "--test-threads=1",
         ])
-        .env(CHILD, "1")
+        .env(CHILD, mode)
         .output()
         .unwrap();
     let report = String::from_utf8_lossy(&output.stdout);
@@ -27,7 +42,6 @@ pub(super) fn isolated() -> bool {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    false
 }
 
 #[derive(Clone, Copy)]

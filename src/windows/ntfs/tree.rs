@@ -359,13 +359,14 @@ impl<'a> Session<'a> {
         self.check()
     }
     fn read(&mut self, ready: impl FnMut(usize, Reading)) -> Check<([Reading; 3], bool)> {
-        self.read_into(Schedule::default(), ready, None)
+        self.read_into(Schedule::default(), ready, None, &mut |_| {})
     }
     fn read_into(
         &mut self,
         schedule: Schedule,
         ready: impl FnMut(usize, Reading),
         mut outline: Option<&mut Builder>,
+        progress: &mut dyn FnMut(u32),
     ) -> Check<([Reading; 3], bool)> {
         // An error at any point permanently revokes this session, even if a
         // directory later reappears under its old name.
@@ -380,6 +381,7 @@ impl<'a> Session<'a> {
         }
         let mut branches: [Option<Branch>; 3] = [None, None, None];
         let mut previous = None;
+        let mut visited = 0u32;
         let rows = scan::run_with(
             schedule,
             || self.check(),
@@ -417,6 +419,12 @@ impl<'a> Session<'a> {
                 if matches!(step, Step::End | Step::Limit) {
                     branches[i] = None;
                     self.boundary()?;
+                } else {
+                    visited += 1;
+                    if visited.is_multiple_of(256) {
+                        self.check()?;
+                        progress(visited);
+                    }
                 }
                 Ok(step)
             },
@@ -444,6 +452,7 @@ fn cold<'a>(
         &UNINTERRUPTED,
         Schedule::default(),
         outline,
+        &mut |_| {},
         emit,
     )
 }
@@ -456,6 +465,7 @@ fn cold_with<'a>(
     stop: &'a AtomicBool,
     schedule: Schedule,
     mut outline: Option<&mut Builder>,
+    progress: &mut dyn FnMut(u32),
     mut emit: impl FnMut(Option<(usize, Reading)>),
 ) -> Check<(Session<'a>, [Reading; 3])> {
     let mut session = Session::start(root, target, stop)?;
@@ -471,6 +481,7 @@ fn cold_with<'a>(
             schedule,
             |slot, row| emit(Some((slot, row))),
             outline.as_deref_mut(),
+            progress,
         ) {
             Ok((rows, false)) => return Ok((session, rows)),
             Ok((_, true)) => return Err("unexpected cache hit"),
@@ -499,20 +510,22 @@ fn cold_with<'a>(
 }
 
 pub fn measure() -> Check<()> {
-    scan_lab(None, &mut |_| {}, &UNINTERRUPTED).map(|_| ())
+    scan_lab(None, &mut |_| {}, &UNINTERRUPTED, &mut |_| {}).map(|_| ())
 }
 pub fn report(
     emit: &mut dyn FnMut(folder_meter::progress::Change),
     stop: &AtomicBool,
+    progress: &mut dyn FnMut(u32),
 ) -> Check<Outcome> {
     let mut b = Builder::lab();
-    let rows = scan_lab(Some(&mut b), emit, stop)?;
+    let rows = scan_lab(Some(&mut b), emit, stop, progress)?;
     b.finish_report(rows)
 }
 fn scan_lab(
     outline: Option<&mut Builder>,
     emit: &mut dyn FnMut(folder_meter::progress::Change),
     stop: &AtomicBool,
+    progress: &mut dyn FnMut(u32),
 ) -> Check<[Reading; 3]> {
     // SAFETY: applies to this diagnostic worker only, which exits after the run.
     unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN) }
@@ -527,6 +540,7 @@ fn scan_lab(
         stop,
         Schedule::default(),
         outline,
+        progress,
         |event| {
             emit(event);
             if !console {
@@ -572,6 +586,9 @@ fn scan_lab(
 }
 
 #[cfg(test)]
+#[path = "large.rs"]
+mod large;
+#[cfg(test)]
 #[path = "resources.rs"]
 mod resources;
 
@@ -587,13 +604,13 @@ mod tests {
 
     // Test-only writer. Production code has no access to this module. Only
     // remove files and empty directories this specific test created.
-    struct Fixture {
+    pub(super) struct Fixture {
         root: PathBuf,
         files: Vec<PathBuf>,
         dirs: Vec<PathBuf>,
     }
     impl Fixture {
-        fn create(label: &str) -> Self {
+        pub(super) fn create(label: &str) -> Self {
             let root =
                 std::env::temp_dir().join(format!("FolderMeter-{label}-{}", std::process::id()));
             fs::create_dir(&root).unwrap();
@@ -608,13 +625,13 @@ mod tests {
             }
             f
         }
-        fn dir(&mut self, parent: &Path, name: &str) -> PathBuf {
+        pub(super) fn dir(&mut self, parent: &Path, name: &str) -> PathBuf {
             let dir = parent.join(name);
             fs::create_dir(&dir).unwrap();
             self.dirs.push(dir.clone());
             dir
         }
-        fn write(&mut self, path: PathBuf, n: usize) -> u128 {
+        pub(super) fn write(&mut self, path: PathBuf, n: usize) -> u128 {
             let mut file = fs::File::create_new(&path).unwrap();
             self.files.push(path.clone());
             file.write_all(&vec![23; n]).unwrap();
@@ -632,7 +649,7 @@ mod tests {
             };
             independent().unwrap()
         }
-        fn handle(&self) -> Owned {
+        pub(super) fn handle(&self) -> Owned {
             // Let setup finish before sampling the stable fixture. This is
             // outside the measured interval and never hides a scan event.
             std::thread::sleep(Duration::from_millis(150));
@@ -649,7 +666,7 @@ mod tests {
                 .unwrap();
             Owned(HANDLE(file.into_raw_handle()))
         }
-        fn branch(&self, i: usize) -> PathBuf {
+        pub(super) fn branch(&self, i: usize) -> PathBuf {
             self.root.join(LAB).join(NAMES[i])
         }
     }
@@ -904,8 +921,16 @@ mod tests {
         let f = Fixture::create("cancel");
         let root = f.handle();
         let stop = AtomicBool::new(false);
-        let (mut session, _) =
-            cold_with(&root, None, &stop, Schedule::default(), None, |_| {}).unwrap();
+        let (mut session, _) = cold_with(
+            &root,
+            None,
+            &stop,
+            Schedule::default(),
+            None,
+            &mut |_| {},
+            |_| {},
+        )
+        .unwrap();
         stop.store(true, Ordering::Release);
         assert_eq!(
             session.read(|_, _| panic!("cancelled")),
@@ -924,6 +949,12 @@ mod tests {
     #[test]
     fn native_resource_profile() {
         if !resources::isolated() {
+            return;
+        }
+        let hosted = std::env::var("FOLDER_METER_CHECK_RUNNER_VOLUME").as_deref() == Ok("1");
+        if resources::large_child() {
+            large::run(hosted);
+            println!("LAB_RES done");
             return;
         }
         let mut f = Fixture::create("resources");
@@ -945,7 +976,6 @@ mod tests {
             drop(fs::read_dir(path).unwrap());
         }
         let root = f.handle();
-        let hosted = std::env::var("FOLDER_METER_CHECK_RUNNER_VOLUME").as_deref() == Ok("1");
         let target = hosted.then(|| device().expect("runner drive"));
         // SAFETY: only the dedicated test worker enters background mode.
         unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN).unwrap() };
@@ -1002,14 +1032,22 @@ mod tests {
         for _ in 0..100 {
             let stop = AtomicBool::new(false);
             let mut delivered = 0;
-            let result = cold_with(&root, target, &stop, Schedule::default(), None, |event| {
-                if let Some((i, _)) = event {
-                    assert_eq!(i, 1);
-                    delivered += 1;
-                    meter.observe();
-                    stop.store(true, Ordering::Release);
-                }
-            });
+            let result = cold_with(
+                &root,
+                target,
+                &stop,
+                Schedule::default(),
+                None,
+                &mut |_| {},
+                |event| {
+                    if let Some((i, _)) = event {
+                        assert_eq!(i, 1);
+                        delivered += 1;
+                        meter.observe();
+                        stop.store(true, Ordering::Release);
+                    }
+                },
+            );
             assert!(matches!(result, Err("scan cancelled")));
             assert_eq!(delivered, 1);
         }
@@ -1052,6 +1090,7 @@ mod tests {
                     &UNINTERRUPTED,
                     plans[plan],
                     None,
+                    &mut |_| {},
                     |event| match event {
                         Some((i, _)) => order.push((i, start.elapsed())),
                         None => {
@@ -1150,7 +1189,7 @@ mod tests {
         use folder_meter::progress::{Job, Update};
         let (wake, wait) = std::sync::mpsc::channel();
         let mut job = Job::start(
-            |emit, stop| {
+            |emit, stop, progress| {
                 let mut f = Fixture::create("channel");
                 let parent = f.branch(0);
                 let dir = f.dir(&parent, "Projects");
@@ -1163,6 +1202,7 @@ mod tests {
                     stop,
                     Schedule::default(),
                     Some(&mut builder),
+                    progress,
                     emit,
                 )?;
                 let snapshot = builder.finish(rows)?;
