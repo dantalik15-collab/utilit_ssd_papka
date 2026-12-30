@@ -22,7 +22,7 @@ fn report_navigates_multiple_pages_and_restores_selection() {
     assert_eq!(v.folder, Some(1));
     r.input(&mut v, 34);
     assert_eq!(v.row, 3);
-    assert_eq!(r.levels[1].level.bar(3, 150).unwrap().pixels, 40);
+    assert_eq!(r.snapshot.child_bar(1, 3, 150).unwrap().pixels, 40);
     r.input(&mut v, 40);
     r.input(&mut v, 13);
     assert_eq!(r.current(v).direct(), 5);
@@ -50,7 +50,7 @@ fn report_sort_preserves_identity_on_ties_back_and_page_change() {
     assert_eq!(v.row, 1);
     r.input(&mut v, 13);
     assert_eq!(v.folder, Some(1));
-    assert_eq!(r.by_size[1], [2, 4, 0, 3, 1]);
+    assert_eq!(r.order(v), [2, 4, 0, 3, 1]);
     r.input(&mut v, 35);
     let empty = r.child(v, v.row).unwrap();
     assert_eq!(r.snapshot.folders()[empty].name(), "B");
@@ -110,7 +110,7 @@ fn native_report_paints_proportional_bars_on_memory_bitmap() {
     b.add_file(1, 2048).unwrap();
     b.add_file(2, 8192).unwrap();
     let r = Report::new(b.finish(complete([2048, 8192, 0])).unwrap()).unwrap();
-    assert_eq!(r.levels[0].labels, ["2 КиБ", "8 КиБ", "0 Б"]);
+    assert!(r.by_size.iter().all(|index| index.get().is_none()));
     // SAFETY: local memory DC with a 32-bit DIB. No screen pixels or
     // Explorer windows are accessed. Restore the DC before cleanup.
     unsafe {
@@ -150,7 +150,7 @@ fn native_report_paints_proportional_bars_on_memory_bitmap() {
                     light,
                     ..View::default()
                 },
-                Some(&r.levels[0]),
+                None,
                 Some(&r),
             );
             assert_eq!(
@@ -165,7 +165,7 @@ fn native_report_paints_proportional_bars_on_memory_bitmap() {
                     light,
                     ..View::default()
                 },
-                Some(&r.levels[0]),
+                None,
                 Some(&r),
             );
             for (x, y) in [(385, 127), (450, 127), (360, 175), (385, 175), (360, 223)] {
@@ -263,4 +263,42 @@ fn summary_never_turns_skips_into_zero_or_full_width() {
     let failed = Notice::stopped("access denied").unwrap();
     assert!(failed.data.labels.iter().all(|label| label == "—"));
     assert!(failed.details[0].contains("Нет доступа"));
+}
+
+#[test]
+fn report_sorts_only_the_current_level_and_reuses_it_until_refresh() {
+    let mut b = Builder::lab();
+    for n in 3..folder_meter::snapshot::MAX_FOLDERS {
+        let id = b
+            .enter(1, &n.to_string().encode_utf16().collect::<Vec<_>>())
+            .unwrap();
+        b.add_file(id, u64::from(n == 4)).unwrap();
+    }
+    let report = Report::new(b.finish(complete([1, 0, 0])).unwrap()).unwrap();
+    let mut v = View {
+        report: true,
+        ..View::default()
+    };
+    report.input(&mut v, 13);
+    assert_eq!(report.child(v, 0), Some(4));
+    assert!(report.by_size.iter().all(|index| index.get().is_none()));
+    report.input(&mut v, 83);
+    assert_eq!(report.child(v, 0), Some(5));
+    assert_eq!(report.child(v, v.row), Some(4));
+    let order = report.order(v).as_ptr();
+    report.input(&mut v, 83);
+    report.input(&mut v, 83);
+    assert_eq!(order, report.order(v).as_ptr());
+    assert_eq!(
+        report
+            .by_size
+            .iter()
+            .filter(|index| index.get().is_some())
+            .count(),
+        1
+    );
+    println!(
+        "LAB_LAZY folders={} sorted_levels=1",
+        report.snapshot.folders().len() - 1
+    );
 }

@@ -62,7 +62,12 @@ pub fn bind(shell: &Shell, layout: &Layout) -> Check<[Bounds; 3]> {
     {
         return Err("unexpected view membership");
     }
-    let mut headers: Vec<_> = layout.headers.iter().collect();
+    // Column count is already checked. Avoid allocating on every recheck.
+    let mut storage = [&layout.headers[0]; 32];
+    let headers = &mut storage[..shell.columns];
+    for (out, header) in headers.iter_mut().zip(&layout.headers) {
+        *out = header;
+    }
     headers.sort_unstable_by_key(|h| h.rect.left);
     let col = headers[shell.size_column].rect;
     for (i, h) in headers.iter().enumerate() {
@@ -122,4 +127,39 @@ pub fn confirm(
         return Err("unstable view");
     }
     bind(first, a)
+}
+
+/// Keep the first confirmed Shell and UIA descriptions for one short trial.
+/// Cell rectangles alone cannot detect a moved header or a changed row.
+/// This confirms geometry only, never NTFS identity or a right to scan.
+#[derive(Default)]
+pub struct Trial {
+    original: Option<(Shell, Layout)>,
+    revoked: bool,
+}
+impl Trial {
+    pub fn accept(
+        &mut self,
+        first: Shell,
+        last: &Shell,
+        a: Layout,
+        b: &Layout,
+        elapsed: Duration,
+    ) -> Check<[Bounds; 3]> {
+        if self.revoked {
+            return Err("view revoked");
+        }
+        // Every early return permanently ends the trial, including A -> B -> A.
+        self.revoked = true;
+        let cells = confirm(&first, last, &a, b, elapsed)?;
+        if let Some((shell, layout)) = &self.original {
+            if *shell != first || *layout != a {
+                return Err("layout changed between confirmations");
+            }
+        } else {
+            self.original = Some((first, a));
+        }
+        self.revoked = false;
+        Ok(cells)
+    }
 }

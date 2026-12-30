@@ -112,3 +112,32 @@ fn subtree_counts_distinguish_zero_allocation_from_empty_folders() {
     assert_eq!((f[deep].total(), f[deep].files()), (0, 2));
     assert_eq!((f[empty].total(), f[empty].files()), (0, 0));
 }
+
+#[test]
+fn child_bars_use_all_pages_and_exclude_direct_files() {
+    let mut b = Builder::lab();
+    b.add_file(1, 50_000).unwrap();
+    for (i, n) in [0, 1, 2, 3, 4].into_iter().enumerate() {
+        let child = b.enter(1, &[65 + i as u16]).unwrap();
+        let nested = b.enter(child, &[90]).unwrap();
+        b.add_file(nested, n).unwrap();
+    }
+    let s = b.finish(rows(50_010, 0)).unwrap();
+    for (slot, expected) in [0, 11, 22, 34, 45].into_iter().enumerate() {
+        let bar = s.child_bar(1, slot, 112).unwrap();
+        assert_eq!(bar.pixels, expected);
+        assert!(!bar.approximate);
+    }
+    assert_eq!(s.child_bar(0, 0, 112).unwrap().pixels, 112);
+    assert!(s.child_bar(1, 5, 112).is_none());
+    assert!(s.child_bar(usize::MAX, 0, 112).is_none());
+    assert_eq!(
+        Builder::lab()
+            .finish(rows(0, 0))
+            .unwrap()
+            .child_bar(0, 2, 112)
+            .unwrap()
+            .pixels,
+        0
+    );
+}

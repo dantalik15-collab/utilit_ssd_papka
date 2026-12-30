@@ -589,6 +589,9 @@ fn scan_lab(
 #[path = "flat.rs"]
 mod flat;
 #[cfg(test)]
+#[path = "indicators.rs"]
+mod indicators;
+#[cfg(test)]
 #[path = "large.rs"]
 mod large;
 #[cfg(test)]

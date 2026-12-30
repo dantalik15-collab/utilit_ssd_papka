@@ -293,7 +293,9 @@ fn trial(light: bool, timing: &mut Timing) -> Check<()> {
                 }
             };
             while work.recv().is_ok() {
-                if answer.send(reader.capture(true)).is_err() {
+                let reply = reader.capture(true);
+                let failed = reply.is_err();
+                if answer.send(reply).is_err() || failed {
                     break;
                 }
             }

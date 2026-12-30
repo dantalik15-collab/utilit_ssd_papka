@@ -1,0 +1,204 @@
+//! Test-only NTFS → GDI check. No real window, screen or Shell calls.
+use super::{tests::Fixture, *};
+use folder_meter::{
+    binding::{Bounds, Header, Layout, Row, Shell, Trial},
+    overlay::Frame as ViewFrame,
+};
+use std::{fs, io::Write};
+
+fn layout(order: [usize; 3]) -> (Shell, Layout) {
+    let area = Bounds {
+        left: -600,
+        top: -40,
+        right: 0,
+        bottom: 120,
+    };
+    let mut origins = [(0, 0); 3];
+    let mut rows = Vec::new();
+    for (row, slot) in order.into_iter().enumerate() {
+        let top = 40 * row as i32;
+        let rect = Bounds {
+            top,
+            bottom: top + 40,
+            ..area
+        };
+        origins[slot] = (-580, top + 5);
+        rows.push(Row {
+            name: NAMES[slot].into(),
+            rect,
+            sizes: vec![(Bounds { left: -300, ..rect }, true)],
+        });
+    }
+    // UIA collection order is deliberately independent of the screen order.
+    rows.reverse();
+    let headers = vec![
+        Header {
+            rect: Bounds {
+                bottom: 0,
+                right: -300,
+                ..area
+            },
+            size_label: false,
+        },
+        Header {
+            rect: Bounds {
+                bottom: 0,
+                left: -300,
+                ..area
+            },
+            size_label: true,
+        },
+    ];
+    (
+        Shell {
+            view: 2,
+            bounds: area,
+            columns: 2,
+            size_column: 1,
+            origins,
+        },
+        Layout { headers, rows },
+    )
+}
+
+/// Never start another traversal to fill an invalid or partial result.
+fn paint_live(
+    s: &mut Session<'_>,
+    frame: &ViewFrame,
+    light: bool,
+    inspect: impl FnOnce(&[u32], folder_meter::overlay::Plan),
+) -> Check<()> {
+    s.boundary()?;
+    let rows = s
+        .cache
+        .as_mut()
+        .ok_or("session revoked")?
+        .get(s.started.elapsed(), true)
+        .ok_or("no complete result")?;
+    confirm_roots(&s.folder, s.volume, &s.anchors)?;
+    s.boundary()?;
+    let mut sizes = [0; 3];
+    for (i, row) in rows.iter().enumerate() {
+        let Size::Complete(n) = row.size else {
+            return Err("not complete");
+        };
+        sizes[i] = n;
+    }
+    crate::raster::paint(frame, light, sizes, |_, plan, pixels| {
+        s.boundary()?;
+        inspect(pixels, plan);
+        Ok(())
+    })
+}
+
+#[test]
+fn measured_bars_follow_identity_and_stop_after_mutation_or_cancel() {
+    let mut f = Fixture::create("indicators");
+    let nested = f.dir(&f.branch(0), "child");
+    let path = nested.join("one.bin");
+    let one = f.write(path.clone(), 4096);
+    let mut three = 0;
+    for n in 0..3 {
+        three += f.write(f.branch(1).join(format!("part{n}.bin")), 4096);
+    }
+    assert!(one > 0);
+    assert_eq!(three, 3 * one);
+    let root = f.handle();
+    let stop = AtomicBool::new(false);
+    let mut last = None;
+    let orders = [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ];
+    let (mut session, rows) = cold_with(
+        &root,
+        None,
+        &stop,
+        Schedule::default(),
+        None,
+        &mut |_| {},
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(
+        rows.map(|r| r.size),
+        [
+            Size::Complete(one),
+            Size::Complete(three),
+            Size::Complete(0)
+        ]
+    );
+    for order in orders {
+        let (shell, ui) = layout(order);
+        let mut trial = Trial::default();
+        let cells = trial
+            .accept(shell.clone(), &shell, ui.clone(), &ui, Duration::ZERO)
+            .unwrap();
+        let frame = ViewFrame {
+            window: 1,
+            pid: 1,
+            born: 1,
+            view: shell.view,
+            rect: shell.bounds,
+            viewport: shell.bounds,
+            dpi: 96,
+            cells,
+        };
+        for light in [false, true] {
+            paint_live(&mut session, &frame, light, |pixels, p| {
+                let (fill, track) = if light {
+                    (0xff993f55, 0xfff0dfe3)
+                } else {
+                    (0xffce7485, 0xff49343b)
+                };
+                assert_eq!(p.track, 112);
+                for (row, slot) in order.into_iter().enumerate() {
+                    let start = (40 * row + 20) * p.width as usize + p.padding as usize;
+                    for x in 3..109 {
+                        assert_eq!(
+                            pixels[start + x],
+                            if x < [28, 84, 0][slot] { fill } else { track }
+                        );
+                    }
+                }
+            })
+            .unwrap();
+        }
+        let mut sorted = order;
+        sorted.swap(0, 1);
+        let (changed, ui) = layout(sorted);
+        assert!(
+            trial
+                .accept(changed.clone(), &changed, ui.clone(), &ui, Duration::ZERO)
+                .is_err()
+        );
+        last = Some(frame);
+    }
+    let frame = last.unwrap();
+    let mut writer = fs::OpenOptions::new().append(true).open(path).unwrap();
+    writer.write_all(&[1; 8192]).unwrap();
+    drop(writer);
+    assert_eq!(session.watch.wait(2000), Err(super::super::watch::CHANGED));
+    assert!(paint_live(&mut session, &frame, false, |_, _| panic!("stale")).is_err());
+    drop(session);
+    let (mut fresh, _) = cold_with(
+        &root,
+        None,
+        &stop,
+        Schedule::default(),
+        None,
+        &mut |_| {},
+        |_| {},
+    )
+    .unwrap();
+    stop.store(true, Ordering::Release);
+    assert_eq!(
+        paint_live(&mut fresh, &frame, false, |_, _| panic!("cancelled")),
+        Err("scan cancelled")
+    );
+    println!("LAB_INDICATORS ntfs=true permutations=6 frames=12 stale=0 cancelled=0");
+}

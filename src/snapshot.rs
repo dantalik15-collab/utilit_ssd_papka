@@ -60,6 +60,18 @@ pub enum Outcome {
     Summary([Reading; 3]),
 }
 impl Snapshot {
+    /// The completed tree already contains the denominator. Exclude files
+    /// directly in the parent and include children on every screen page.
+    pub fn child_bar(&self, parent: usize, slot: usize, width: u32) -> Option<crate::Bar> {
+        let folder = self.0.get(parent)?;
+        let child = self.0.get(*folder.children.get(slot)?)?;
+        let total = folder.total.checked_sub(folder.direct)?;
+        Some(crate::Bar {
+            pixels: crate::pixels(child.total, total, width),
+            approximate: false,
+        })
+    }
+
     pub fn folders(&self) -> &[Folder] {
         &self.0
     }

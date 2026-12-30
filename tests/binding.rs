@@ -104,3 +104,90 @@ fn navigation_reflow_and_deadline() {
     other.rows[0].sizes[0].0.left += 1;
     assert!(confirm(&s, &s, &l, &other, Duration::ZERO).is_err());
 }
+
+#[test]
+fn unchanged_cells_do_not_hide_layout_changes_or_revive_a_trial() {
+    let (shell, layout) = fixture();
+    let original = bind(&shell, &layout).unwrap();
+    for change in 0..4 {
+        let mut trial = Trial::default();
+        for _ in 0..2 {
+            assert_eq!(
+                trial.accept(
+                    shell.clone(),
+                    &shell,
+                    layout.clone(),
+                    &layout,
+                    Duration::ZERO
+                ),
+                Ok(original)
+            );
+        }
+        let mut next = shell.clone();
+        let mut ui = layout.clone();
+        match change {
+            0 => next.origins[0].0 += 1,
+            1 => ui.headers[1].rect.left += 1,
+            2 => ui.rows[1].rect.left += 1,
+            _ => {
+                next.origins.swap(0, 1);
+                ui.rows[0].name = NAMES[1].into();
+                ui.rows[1].name = NAMES[0].into();
+            }
+        }
+        let new_cells = bind(&next, &ui).unwrap();
+        assert_eq!(new_cells == original, change != 3);
+        assert!(
+            trial
+                .accept(next.clone(), &next, ui.clone(), &ui, Duration::ZERO)
+                .is_err()
+        );
+        assert_eq!(
+            trial.accept(
+                shell.clone(),
+                &shell,
+                layout.clone(),
+                &layout,
+                Duration::ZERO
+            ),
+            Err("view revoked")
+        );
+    }
+}
+
+#[test]
+fn missed_deadline_or_occupied_cell_permanently_revokes_trial() {
+    let (shell, layout) = fixture();
+    for expired in [true, false] {
+        let mut trial = Trial::default();
+        trial
+            .accept(
+                shell.clone(),
+                &shell,
+                layout.clone(),
+                &layout,
+                Duration::ZERO,
+            )
+            .unwrap();
+        let mut next = layout.clone();
+        if !expired {
+            next.rows[2].sizes[0].1 = false;
+        }
+        let elapsed = if expired { MAX_AGE } else { Duration::ZERO };
+        assert!(
+            trial
+                .accept(shell.clone(), &shell, next.clone(), &next, elapsed)
+                .is_err()
+        );
+        assert_eq!(
+            trial.accept(
+                shell.clone(),
+                &shell,
+                layout.clone(),
+                &layout,
+                Duration::ZERO
+            ),
+            Err("view revoked")
+        );
+    }
+}

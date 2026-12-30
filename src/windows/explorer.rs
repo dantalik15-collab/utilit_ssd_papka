@@ -235,6 +235,7 @@ pub struct Reader {
     api: IUIAutomation2,
     shell: shell::Worker,
     device: Option<volume::Volume>,
+    trial: binding::Trial,
     // Struct fields drop in declaration order. Release all COM objects first.
     _guard: Apartment,
 }
@@ -269,6 +270,7 @@ impl Reader {
             api,
             shell: shell::Worker::new()?,
             device: None,
+            trial: binding::Trial::default(),
             _guard,
         })
     }
@@ -343,7 +345,7 @@ impl Reader {
             .sample(initial.window.0 as isize, initial.pid, overlay)?;
         check()?;
         self.device = Some(target);
-        let cells = binding::confirm(&first, &last, &a, &b, started.elapsed())?;
+        let cells = self.trial.accept(first, &last, a, &b, started.elapsed())?;
         let RECT {
             left,
             top,
@@ -361,8 +363,8 @@ impl Reader {
                 right,
                 bottom,
             },
-            view: first.view,
-            viewport: first.bounds,
+            view: last.view,
+            viewport: last.bounds,
             dpi: unsafe { GetDpiForWindow(initial.window) },
             cells,
         })

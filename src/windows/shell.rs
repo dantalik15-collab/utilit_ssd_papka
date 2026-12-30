@@ -115,9 +115,10 @@ fn read(top: HWND, pid: u32, overlay: bool) -> Check<Shell> {
         if !(2..=32).contains(&n) {
             return Err("column budget");
         }
-        let mut keys = vec![PROPERTYKEY::default(); n];
+        let mut storage = [PROPERTYKEY::default(); 32];
+        let keys = &mut storage[..n];
         columns
-            .GetColumns(CM_ENUM_VISIBLE, &mut keys)
+            .GetColumns(CM_ENUM_VISIBLE, keys)
             .map_err(|_| "property keys")?;
         let mut sizes = keys
             .iter()
@@ -134,9 +135,13 @@ fn read(top: HWND, pid: u32, overlay: bool) -> Check<Shell> {
             let item = Pidl::new(view.Item(i).map_err(|_| "child PIDL")?)?;
             let absolute = Pidl::new(ILCombine(Some(parent.0), Some(item.0)))?;
             let path = absolute.path()?;
+            let leaf = path
+                .strip_prefix(LAB)
+                .and_then(|tail| tail.strip_prefix('\\'))
+                .ok_or("unexpected parent PIDL")?;
             let slot = NAMES
                 .iter()
-                .position(|name| path == format!(r"{LAB}\{name}"))
+                .position(|name| *name == leaf)
                 .ok_or("unexpected child PIDL")?;
             if seen[slot] {
                 return Err("duplicate child PIDL");

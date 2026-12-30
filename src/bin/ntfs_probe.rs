@@ -12,6 +12,11 @@ mod ntfs;
 #[path = "../windows/volume.rs"]
 mod volume;
 
+// Measured bytes reach the Explorer rasterizer only in off-screen tests.
+#[cfg(all(test, windows))]
+#[path = "../windows/raster.rs"]
+mod raster;
+
 #[cfg(windows)]
 fn main() -> std::process::ExitCode {
     let flag = |name: &str| {

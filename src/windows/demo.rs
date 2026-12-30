@@ -7,7 +7,7 @@ use folder_meter::{
     scan::Reading,
 };
 use std::{
-    cell::{Cell, RefCell},
+    cell::{Cell, OnceCell, RefCell},
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     rc::Rc,
     sync::Arc,
@@ -170,29 +170,15 @@ impl Notice {
 
 struct Report {
     snapshot: Snapshot,
-    levels: Vec<Prepared>,
     heading: String,
-    by_size: Vec<Vec<usize>>,
+    by_size: Vec<OnceCell<Vec<usize>>>,
 }
 impl Report {
     fn new(snapshot: Snapshot) -> Option<Self> {
         let folders = snapshot.folders();
-        let levels = folders
-            .iter()
-            .map(|f| Prepared::new(f.children().iter().map(|&id| folders[id].total())))
-            .collect::<Option<Vec<_>>>()?;
-        // Permute row indexes only. The data and folder IDs stay in scan order.
-        let by_size = folders
-            .iter()
-            .map(|dir| {
-                let children = dir.children();
-                let mut order: Vec<_> = (0..children.len()).collect();
-                order.sort_unstable_by_key(|&slot| {
-                    (std::cmp::Reverse(folders[children[slot]].total()), slot)
-                });
-                order
-            })
-            .collect();
+        let mut by_size = Vec::new();
+        by_size.try_reserve_exact(folders.len()).ok()?;
+        by_size.resize_with(folders.len(), OnceCell::new);
         let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
         let heading = format!(
             "СНИМОК  ·  {:02}.{:02}  {:02}:{:02}:{:02}",
@@ -200,7 +186,6 @@ impl Report {
         );
         Some(Self {
             snapshot,
-            levels,
             heading,
             by_size,
         })
@@ -208,19 +193,28 @@ impl Report {
     fn current(&self, v: View) -> &Folder {
         &self.snapshot.folders()[v.folder.unwrap_or(0)]
     }
+    // Cache only requested orderings. Folder IDs never depend on row order.
+    fn order(&self, v: View) -> &[usize] {
+        self.by_size[v.folder.unwrap_or(0)].get_or_init(|| {
+            let children = self.current(v).children();
+            let folders = self.snapshot.folders();
+            let mut order: Vec<_> = (0..children.len()).collect();
+            order.sort_unstable_by_key(|&slot| {
+                (std::cmp::Reverse(folders[children[slot]].total()), slot)
+            });
+            order
+        })
+    }
     fn slot(&self, v: View, row: usize) -> Option<usize> {
         if v.largest_first {
-            self.by_size[v.folder.unwrap_or(0)].get(row).copied()
+            self.order(v).get(row).copied()
         } else {
             (row < self.current(v).children().len()).then_some(row)
         }
     }
     fn position(&self, v: View, slot: usize) -> usize {
         if v.largest_first {
-            self.by_size[v.folder.unwrap_or(0)]
-                .iter()
-                .position(|&i| i == slot)
-                .unwrap_or(0)
+            self.order(v).iter().position(|&i| i == slot).unwrap_or(0)
         } else {
             slot
         }
@@ -356,10 +350,7 @@ impl Canvas {
         if v.report {
             let report = REPORT.with_borrow(Clone::clone);
             let notice = NOTICE.with_borrow(Clone::clone);
-            let level = report
-                .as_ref()
-                .map(|r| &r.levels[v.folder.unwrap_or(0)])
-                .or_else(|| notice.as_ref().map(|n| &n.data));
+            let level = notice.as_ref().map(|n| &n.data);
             self.table(bounds, v, level, report.as_deref());
         } else {
             EXAMPLES.with(|sets| {
@@ -431,7 +422,7 @@ impl Canvas {
         self.block(rect(28, 95, 544, 1), 0, line);
         let width = self.px(112) as u32;
         let first = v.row / PAGE * PAGE;
-        let count = data.map_or(3, |d| d.labels.len());
+        let count = report.map_or(3, |r| r.current(v).children().len());
         if count == 0 {
             self.text(
                 rect(28, 148, 544, 40),
@@ -460,7 +451,22 @@ impl Canvas {
             self.block(rect(29, y + 17, 21, 14), 2, 0xf1ba48);
             self.block(rect(29, y + 20, 21, 11), 2, 0xffd675);
             self.text(rect(64, y, 276, 46), name, fg, 16, false);
-            let Some(data) = data else {
+            let measured;
+            let (bar, label, complete) = if let Some(r) = report {
+                let child = r.current(v).children()[slot];
+                measured = format_bytes(r.snapshot.folders()[child].total(), Language::Ru);
+                (
+                    r.snapshot.child_bar(v.folder.unwrap_or(0), slot, width),
+                    measured.as_str(),
+                    true,
+                )
+            } else if let Some(data) = data {
+                (
+                    data.level.bar(slot, width),
+                    data.labels[slot].as_str(),
+                    matches!(data.level.size(slot), Some(Size::Complete(_))),
+                )
+            } else {
                 let label = match PREVIEW.get().rows[i] {
                     Size::Complete(n) => format_bytes(n, Language::Ru),
                     Size::Partial(_) => "Пропуски".into(),
@@ -473,7 +479,7 @@ impl Canvas {
             };
             let mut r = rect(352, y + 20, 112, 6);
             r.right = r.left + width as i32;
-            if let Some(bar) = data.level.bar(slot, width) {
+            if let Some(bar) = bar {
                 if bar.approximate {
                     self.text(rect(323, y, 26, 46), "≈", muted, 17, true);
                 }
@@ -481,12 +487,12 @@ impl Canvas {
                 r.right = r.left + bar.pixels as i32;
                 self.block(r, 3, fill);
             }
-            let label_rect = if matches!(data.level.size(slot), Some(Size::Complete(_))) {
+            let label_rect = if complete {
                 rect(472, y, 100, 46)
             } else {
                 rect(352, y, 220, 46)
             };
-            self.text(label_rect, &data.labels[slot], fg, 16, true);
+            self.text(label_rect, label, fg, 16, true);
         }
         self.block(rect(28, 258, 544, 1), 0, line);
         let details = rect(28, 269, 544, 28);
@@ -494,7 +500,7 @@ impl Canvas {
         if let Some(n) = notice {
             self.text(details, &n.details[v.row], muted, 14, false);
             self.text(hint, n.hint, muted, 14, false);
-        } else if data.is_none() {
+        } else if report.is_none() && data.is_none() {
             let preview = PREVIEW.get();
             let count;
             let info = if preview.visited != 0 {
