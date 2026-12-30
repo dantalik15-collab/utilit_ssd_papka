@@ -10,7 +10,7 @@ fn classify(status: windows::core::Result<()>) -> Check<()> {
     }
 }
 
-pub(super) fn check(directory: &Owned) -> Check<()> {
+fn check(directory: &Owned) -> Check<()> {
     let mut basic = CF_SYNC_ROOT_BASIC_INFO::default();
     // SAFETY: a live directory handle with READ_ATTRIBUTES. BASIC requires
     // exactly this structure. The output is never used, even on success.
@@ -23,23 +23,45 @@ pub(super) fn check(directory: &Owned) -> Check<()> {
             None,
         )
     };
-    #[cfg(test)]
-    {
-        static ONCE: std::sync::Once = std::sync::Once::new();
-        ONCE.call_once(|| {
-            println!(
-                "LAB_SYNC local directory status={:?}",
-                result.as_ref().err().map(|e| e.code())
-            )
-        });
+    if let Err(e) = &result {
+        println!("Cloud Files HRESULT 0x{:08X}", e.code().0);
     }
     classify(result)
+}
+
+// Separate lab diagnostic. Never infer absence of a provider from a
+// generic failure. No successful outcome authorizes a subsequent scan.
+pub fn diagnose() -> Check<()> {
+    let (target, root) = lab_root()?;
+    probe(&root, Some(target))
+}
+
+pub(super) fn probe(root: &Owned, target: Option<Volume>) -> Check<()> {
+    let vol = identify(root, true)?.VolumeSerialNumber;
+    let lab = lookup(root, LAB, true)?;
+    let meta = open(Some(root), LAB, true)?;
+    verify(root, &meta, LAB, true, vol, lab)?;
+    if let Some(target) = target {
+        volume::verify(target)?;
+    }
+    check(&meta)?;
+    verify(root, &meta, LAB, true, vol, lab)?;
+    if let Some(target) = target {
+        volume::verify(target)?;
+    }
+    Ok(())
 }
 
 #[test]
 fn sync_root_and_inconclusive_results_block_listing() {
     assert_eq!(classify(Ok(())), Err("sync root"));
+    assert_eq!(
+        classify(Err(ERROR_NOT_A_CLOUD_SYNC_ROOT.to_hresult().into())),
+        Ok(())
+    );
     for error in [
+        ERROR_INVALID_FUNCTION,
+        ERROR_NOT_A_CLOUD_FILE,
         ERROR_ACCESS_DENIED,
         ERROR_INVALID_PARAMETER,
         ERROR_NOT_SUPPORTED,

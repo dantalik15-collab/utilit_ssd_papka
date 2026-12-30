@@ -252,12 +252,15 @@ struct Session<'a> {
     folder: Owned,
     watch: Watch,
     started: Instant,
-    target: Option<&'a str>,
+    target: Option<Volume>,
     cache: Option<Cache<3>>,
 }
 impl<'a> Session<'a> {
-    fn start(root: &'a Owned, target: Option<&'a str>) -> Check<Self> {
+    fn start(root: &'a Owned, target: Option<Volume>) -> Check<Self> {
         let started = Instant::now();
+        if let Some(expected) = target {
+            volume::verify(expected)?;
+        }
         let id = identify(root, true)?;
         let volume = id.VolumeSerialNumber;
         let lab = lookup(root, LAB, true)?;
@@ -293,19 +296,15 @@ impl<'a> Session<'a> {
         }
         self.watch.check()
     }
+    // Check once per directory page and before delivery, not for each file.
     fn boundary(&self) -> Check<()> {
+        if let Some(expected) = self.target {
+            volume::verify(expected)?;
+        }
         self.check()?;
         verify(self.root, &self.folder, LAB, true, self.volume, self.lab)?;
         validate_directory(&self.folder, self.lab, self.volume)?;
         self.check()
-    }
-    fn publishable(&self) -> Check<()> {
-        if let Some(target) = self.target
-            && device()? != target
-        {
-            return Err("drive changed");
-        }
-        self.boundary()
     }
     fn read(&mut self, ready: impl FnMut(usize, Reading)) -> Check<([Reading; 3], bool)> {
         self.read_into(ready, None)
@@ -318,11 +317,11 @@ impl<'a> Session<'a> {
         // An error at any point permanently revokes this session, even if a
         // directory later reappears under its old name.
         let mut cache = self.cache.take().ok_or("session revoked")?;
-        self.publishable()?;
+        self.boundary()?;
         let start = self.started.elapsed();
         if let Some(rows) = cache.get(start, true) {
             confirm_roots(&self.folder, self.volume, &self.anchors)?;
-            self.publishable()?;
+            self.boundary()?;
             self.cache = Some(cache);
             return Ok((rows, true));
         }
@@ -334,7 +333,7 @@ impl<'a> Session<'a> {
                     branches[i] = Some(
                         match Branch::start(&self.folder, i, self.volume, self.anchors[i]) {
                             Err(DENIED) => {
-                                self.publishable()?;
+                                self.boundary()?;
                                 return Ok(Step::RootDenied);
                             }
                             other => other?,
@@ -347,14 +346,14 @@ impl<'a> Session<'a> {
                     .advance(self, outline.as_deref_mut())?;
                 if matches!(step, Step::End | Step::Limit) {
                     branches[i] = None;
-                    self.publishable()?;
+                    self.boundary()?;
                 }
                 Ok(step)
             },
             ready,
         )?;
         confirm_roots(&self.folder, self.volume, &self.anchors)?;
-        self.publishable()?;
+        self.boundary()?;
         cache.save(start, rows);
         self.cache = Some(cache);
         Ok((rows, false))
@@ -365,7 +364,7 @@ impl<'a> Session<'a> {
 // loss of observation, identity mismatch, access errors or cache validation.
 fn cold<'a>(
     root: &'a Owned,
-    target: Option<&'a str>,
+    target: Option<Volume>,
     mut outline: Option<&mut Builder>,
     mut emit: impl FnMut(Option<(usize, Reading)>),
 ) -> Check<(Session<'a>, [Reading; 3])> {
@@ -422,7 +421,7 @@ fn scan_lab(
     let started = Instant::now();
     let (target, root) = lab_root()?;
     let console = outline.is_none();
-    let (mut session, rows) = cold(&root, Some(&target), outline, |event| {
+    let (mut session, rows) = cold(&root, Some(target), outline, |event| {
         emit(event);
         if !console {
             return;
@@ -457,7 +456,7 @@ fn scan_lab(
             );
         }
     }
-    session.publishable()?;
+    session.boundary()?;
     drop(session);
     if console {
         println!("Снимок завершён. Дальнейшие изменения не отслеживаются.");
@@ -599,7 +598,7 @@ mod tests {
         let expected = f.write(f.branch(1).join("ok.bin"), 8192);
         junction(&mut f, false);
         let root = f.handle();
-        LINK_OPENS.set(0);
+        EXCLUDED_OPENS.set(0);
         let (mut session, rows) = cold(&root, None, None, |_| {}).unwrap();
         assert_eq!(
             rows.map(|r| r.size),
@@ -613,8 +612,36 @@ mod tests {
         let (again, hit) = session.read(|_, _| {}).unwrap();
         assert!(!hit);
         assert_eq!(again, rows);
-        assert_eq!(LINK_OPENS.get(), 0);
+        assert_eq!(EXCLUDED_OPENS.get(), 0);
         println!("LAB_FS junction attempts_to_open_link=0 cached={hit}");
+    }
+
+    #[test]
+    fn native_offline_file_is_skipped_before_open() {
+        use std::os::windows::fs::MetadataExt;
+        let mut f = Fixture::create("offline");
+        // Brand new, empty, local test file. No real provider or placeholder.
+        let path = f.branch(0).join("redirect");
+        let file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .attributes(FILE_ATTRIBUTE_OFFLINE.0)
+            .open(&path)
+            .unwrap();
+        f.files.push(path);
+        assert_ne!(
+            file.metadata().unwrap().file_attributes() & FILE_ATTRIBUTE_OFFLINE.0,
+            0
+        );
+        drop(file);
+        let root = f.handle();
+        EXCLUDED_OPENS.set(0);
+        let (mut session, rows) = cold(&root, None, None, |_| {}).unwrap();
+        assert_eq!(rows[0].size, Size::Partial(0));
+        assert_eq!(rows[0].skipped, 1);
+        assert!(!session.read(|_, _| {}).unwrap().1);
+        assert_eq!(EXCLUDED_OPENS.get(), 0);
+        println!("LAB_FS offline attempts_to_open_file=0 cached=false");
     }
 
     #[test]
@@ -738,6 +765,10 @@ mod tests {
         }
         let small = f.write(b.join("sample.bin"), 4096);
         let root = f.handle();
+        // CI exercises the same real D: query at each boundary. Reading
+        // directory contents remains restricted to the temporary fixture.
+        let target = (std::env::var("FOLDER_METER_CHECK_RUNNER_VOLUME").as_deref() == Ok("1"))
+            .then(|| device().expect("runner drive"));
         let samples = if cfg!(debug_assertions) { 1 } else { 100 };
         let mut first = Vec::new();
         let mut all = Vec::new();
@@ -746,7 +777,7 @@ mod tests {
         for _ in 0..samples {
             let start = Instant::now();
             let mut order = Vec::with_capacity(3);
-            let (mut session, rows) = cold(&root, None, None, |event| match event {
+            let (mut session, rows) = cold(&root, target, None, |event| match event {
                 Some((i, _)) => order.push((i, start.elapsed())),
                 None => {
                     order.clear();
@@ -922,6 +953,72 @@ mod tests {
         assert!(invalid.is_err());
         assert_eq!(
             session.read(|_, _| panic!("reused revoked session")),
+            Err("session revoked")
+        );
+    }
+
+    fn mock_volume(id: u32) -> Volume {
+        Volume::parse(
+            &format!("\\Device\\HarddiskVolume{id}\0\0")
+                .encode_utf16()
+                .collect::<Vec<_>>(),
+        )
+        .unwrap()
+    }
+
+    // One thread-local reply per test. No real mappings or drive letters change.
+    struct SimulatedDrive;
+    impl SimulatedDrive {
+        fn set(value: Check<Volume>) -> Self {
+            volume::SIMULATED.set(Some(value));
+            Self
+        }
+    }
+    impl Drop for SimulatedDrive {
+        fn drop(&mut self) {
+            volume::SIMULATED.set(None);
+        }
+    }
+
+    #[test]
+    fn native_changed_drive_stops_before_another_result() {
+        let f = Fixture::create("drive-change");
+        let root = f.handle();
+        let original = mock_volume(12);
+        let _guard = SimulatedDrive::set(Ok(original));
+        let mut delivered = 0;
+        let result = cold(&root, Some(original), None, |event| {
+            assert!(event.is_some(), "drive changes cannot restart a scan");
+            delivered += 1;
+            volume::SIMULATED.set(Some(Ok(mock_volume(13))));
+        });
+        assert!(matches!(result, Err("drive changed")));
+        assert_eq!(delivered, 1);
+        assert!(matches!(
+            Session::start(&root, Some(original)),
+            Err("drive changed")
+        ));
+    }
+
+    #[test]
+    fn native_unverifiable_drive_permanently_revokes_warm_cache() {
+        let f = Fixture::create("drive-cache");
+        let root = f.handle();
+        let original = mock_volume(12);
+        let _guard = SimulatedDrive::set(Ok(original));
+        let (mut session, rows) = cold(&root, Some(original), None, |_| {}).unwrap();
+        assert_eq!(
+            session.read(|_, _| panic!("expected cache hit")),
+            Ok((rows, true))
+        );
+        volume::SIMULATED.set(Some(Err("not local")));
+        assert_eq!(
+            session.read(|_, _| panic!("unexpected scan")),
+            Err("not local")
+        );
+        volume::SIMULATED.set(Some(Ok(original)));
+        assert_eq!(
+            session.read(|_, _| panic!("unexpected reuse")),
             Err("session revoked")
         );
     }

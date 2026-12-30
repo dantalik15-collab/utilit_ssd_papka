@@ -19,6 +19,20 @@ fn main() -> std::process::ExitCode {
             .skip(1)
             .eq([std::ffi::OsString::from(name)])
     };
+    if flag("--check-d") {
+        return match common::bounded(ntfs::cloud::diagnose) {
+            Ok(()) => {
+                println!(
+                    "Получен ERROR_NOT_A_CLOUD_SYNC_ROOT для FolderMeterLab. Вложенные папки не проверялись."
+                );
+                std::process::ExitCode::SUCCESS
+            }
+            Err(reason) => {
+                eprintln!("STOP: {reason}. Источник не подтверждён. Обход не запускался.");
+                std::process::ExitCode::FAILURE
+            }
+        };
+    }
     let report = flag("--report-d");
     if report || flag("--tree-d") {
         println!("Тестовый снимок D:\\FolderMeterLab. До завершения данные предварительные.");
@@ -38,7 +52,9 @@ fn main() -> std::process::ExitCode {
         };
     }
     if !flag("--lab-d") {
-        eprintln!("Lab only. Read README.md before using --lab-d, --tree-d or --report-d.");
+        eprintln!(
+            "Lab only. Read README.md before using --check-d, --lab-d, --tree-d or --report-d."
+        );
         return std::process::ExitCode::FAILURE;
     }
     match common::bounded(ntfs::sample) {

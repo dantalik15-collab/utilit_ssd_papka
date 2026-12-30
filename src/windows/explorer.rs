@@ -234,7 +234,7 @@ pub struct Reader {
     rows: Query,
     api: IUIAutomation2,
     shell: shell::Worker,
-    device: Option<String>,
+    device: Option<volume::Volume>,
     // Struct fields drop in declaration order. Release all COM objects first.
     _guard: Apartment,
 }
@@ -314,17 +314,21 @@ impl Reader {
 
     pub fn capture(&mut self, overlay: bool) -> Check<folder_meter::overlay::Frame> {
         let (initial, _process) = foreground()?;
-        let target = volume::device()?;
-        if self.device.as_ref().is_some_and(|id| id != &target) {
-            return Err("drive changed between captures");
-        }
         let started = Instant::now();
+        let target = match self.device {
+            Some(original) => {
+                volume::verify(original)?;
+                original
+            }
+            None => volume::device()?,
+        };
         let check = || -> Check<()> {
             if started.elapsed() >= binding::MAX_AGE || foreground()?.0 != initial {
                 return Err("foreground changed or geometry expired");
             }
-            Ok(())
+            volume::verify(target)
         };
+        check()?;
         let first = self
             .shell
             .sample(initial.window.0 as isize, initial.pid, overlay)?;
@@ -337,9 +341,6 @@ impl Reader {
         let last = self
             .shell
             .sample(initial.window.0 as isize, initial.pid, overlay)?;
-        if volume::device()? != target {
-            return Err("drive changed");
-        }
         check()?;
         self.device = Some(target);
         let cells = binding::confirm(&first, &last, &a, &b, started.elapsed())?;

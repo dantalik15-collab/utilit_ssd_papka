@@ -8,6 +8,7 @@ pub mod progress;
 pub mod records;
 pub mod scan;
 pub mod snapshot;
+pub mod source;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Size {

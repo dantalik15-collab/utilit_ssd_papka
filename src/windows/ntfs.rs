@@ -1,5 +1,5 @@
 use crate::common::{Check, Owned};
-use crate::volume::device;
+use crate::volume::{self, Volume, device};
 use folder_meter::records::{self, Entry};
 use windows::{
     Wdk::{Foundation::OBJECT_ATTRIBUTES, Storage::FileSystem as nt},
@@ -33,7 +33,7 @@ fn open(parent: Option<&Owned>, name: &str, directory: bool) -> Check<Owned> {
 }
 
 #[cfg(test)]
-thread_local! {static LINK_OPENS:std::cell::Cell<u32>=const{std::cell::Cell::new(0)};}
+thread_local! {static EXCLUDED_OPENS:std::cell::Cell<u32>=const{std::cell::Cell::new(0)};}
 
 enum Request<'a> {
     Metadata {
@@ -50,7 +50,7 @@ fn native_open(request: Request<'_>) -> Check<Owned> {
     if let Request::Metadata { name, .. } = &request
         && name.iter().copied().eq("redirect".encode_utf16())
     {
-        LINK_OPENS.set(LINK_OPENS.get() + 1);
+        EXCLUDED_OPENS.set(EXCLUDED_OPENS.get() + 1);
     }
     let asynchronous = matches!(request, Request::Watch(_));
     let base = FILE_READ_ATTRIBUTES | SYNCHRONIZE;
@@ -158,9 +158,8 @@ macro_rules! info {
         data
     }};
 }
-#[cfg(test)]
 #[path = "ntfs/cloud.rs"]
-mod cloud;
+pub mod cloud;
 #[path = "ntfs/tree.rs"]
 pub mod tree;
 #[path = "ntfs/watch.rs"]
@@ -267,7 +266,7 @@ fn verify(
     Ok(())
 }
 
-fn lab_root() -> Check<(String, Owned)> {
+fn lab_root() -> Check<(Volume, Owned)> {
     let target = device()?;
     let root = open(None, &format!("{target}\\"), true)?;
     let mut fs = [0u16; 32];
@@ -278,14 +277,13 @@ fn lab_root() -> Check<(String, Owned)> {
         return Err("NTFS required");
     }
     let listing = for_listing(&root)?;
+    volume::verify(target)?;
     Ok((target, listing))
 }
 pub fn sample() -> Check<u64> {
     let (target, listing) = lab_root()?;
     let bytes = measure_lab(&listing)?;
-    if device()? != target {
-        return Err("drive changed");
-    }
+    volume::verify(target)?;
     Ok(bytes)
 }
 fn measure_lab(root: &Owned) -> Check<u64> {
@@ -353,7 +351,7 @@ mod tests {
             .unwrap();
         use std::os::windows::io::IntoRawHandle;
         let root = Owned(HANDLE(root.into_raw_handle()));
-        println!("LAB_SYNC fixture {:?}", cloud::check(&root));
+        println!("LAB_SYNC fixture {:?}", cloud::probe(&root, None));
         let bytes = measure_lab(&root).expect("native test fixture was rejected");
         let entry = lookup(&root, LAB, true).unwrap();
         let meta = open(Some(&root), LAB, true).unwrap();
