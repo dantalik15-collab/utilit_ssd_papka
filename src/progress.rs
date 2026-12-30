@@ -7,12 +7,16 @@ use crate::{
     snapshot::{Outcome, Snapshot},
 };
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::{Duration, Instant};
 
 pub const ATTEMPTS: usize = 3;
 pub const TIMEOUT: Duration = Duration::from_secs(15);
 pub type Change = Option<(usize, Reading)>;
-pub type Scan = fn(&mut dyn FnMut(Change)) -> Check<Outcome>;
+pub type Scan = fn(&mut dyn FnMut(Change), &AtomicBool) -> Check<Outcome>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Preview {
@@ -65,27 +69,37 @@ pub enum Update {
     Stopped(&'static str),
 }
 pub struct Job {
+    cancelled: Arc<AtomicBool>,
     incoming: Receiver<Event>,
     started: Instant,
     preview: Preview,
+}
+impl Drop for Job {
+    fn drop(&mut self) {
+        // Do not join a worker that may be inside a synchronous OS call.
+        self.cancelled.store(true, Ordering::Release);
+    }
 }
 impl Job {
     pub fn start(scan: Scan, wake: impl Fn() + Send + 'static) -> Check<Self> {
         // Three rows per pass, one reset between passes and one final result.
         let (send, incoming) = mpsc::sync_channel(ATTEMPTS * 4);
         let started = Instant::now();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&cancelled);
         std::thread::Builder::new()
             .spawn(move || {
                 let notify = |message| {
-                    if send.try_send(message).is_ok() {
+                    if !stop.load(Ordering::Acquire) && send.try_send(message).is_ok() {
                         wake();
                     }
                 };
-                let result = scan(&mut |change| notify(Event::Change(change)));
+                let result = scan(&mut |change| notify(Event::Change(change)), &stop);
                 notify(Event::Done(result));
             })
             .map_err(|_| "report worker")?;
         Ok(Self {
+            cancelled,
             incoming,
             started,
             preview: Preview::default(),
@@ -99,6 +113,7 @@ impl Job {
         let mut changed = false;
         loop {
             if self.remaining().is_zero() {
+                self.cancelled.store(true, Ordering::Release);
                 return Err("report timeout");
             }
             match self.incoming.try_recv() {
@@ -146,6 +161,7 @@ mod tests {
         (
             send,
             Job {
+                cancelled: Arc::new(AtomicBool::new(false)),
                 incoming,
                 started: Instant::now(),
                 preview: Preview::default(),
@@ -187,11 +203,23 @@ mod tests {
         assert!(matches!(job.poll(), Err("progress mismatch")));
     }
     #[test]
+    fn dropping_a_report_only_cancels_its_own_worker() {
+        let (_, prior) = fixture();
+        let token = Arc::clone(&prior.cancelled);
+        let (_, next) = fixture();
+        assert!(!token.load(Ordering::Acquire));
+        drop(prior);
+        assert!(token.load(Ordering::Acquire));
+        assert!(!next.cancelled.load(Ordering::Acquire));
+    }
+
+    #[test]
     fn expiry_and_worker_loss_are_terminal() {
         let (send, mut job) = fixture();
         send.send(Event::Change(Some((0, complete(8))))).unwrap();
         job.started -= TIMEOUT;
         assert!(matches!(job.poll(), Err("report timeout")));
+        assert!(job.cancelled.load(Ordering::Acquire));
         let (send, mut job) = fixture();
         drop(send);
         assert!(matches!(job.poll(), Err("report worker stopped")));
@@ -200,7 +228,7 @@ mod tests {
     fn all_attempts_fit_without_waiting_for_the_window() {
         let (done, wake) = mpsc::channel();
         let mut job = Job::start(
-            |emit| {
+            |emit, _| {
                 for n in [12, 7, 0] {
                     for i in 0..3 {
                         emit(Some((i, complete(n))));

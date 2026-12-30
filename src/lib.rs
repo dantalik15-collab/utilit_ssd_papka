@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 pub mod binding;
+pub mod cpu;
 pub mod overlay;
 pub mod progress;
 pub mod records;

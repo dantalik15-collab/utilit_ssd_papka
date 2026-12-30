@@ -65,8 +65,12 @@ impl Watch {
     }
 
     pub fn check(&self) -> Check<()> {
+        self.wait(0)
+    }
+
+    pub fn wait(&self, millis: u32) -> Check<()> {
         // SAFETY: this object retains exclusive ownership of the event handle.
-        match unsafe { WaitForSingleObject(self.event.0, 0) } {
+        match unsafe { WaitForSingleObject(self.event.0, millis) } {
             WAIT_TIMEOUT => Ok(()),
             WAIT_OBJECT_0 => {
                 let mut bytes = 0;

@@ -68,7 +68,7 @@ fn report_sort_preserves_identity_on_ties_back_and_page_change() {
 #[test]
 fn native_report_worker_wakes_window_and_refresh_clears_all_old_state() {
     use windows::Win32::System::Threading::WaitForSingleObject;
-    let mut active = Active::start(|emit| {
+    let mut active = Active::start(|emit, _| {
         let rows = complete([0, 0, 0]);
         for i in [2, 0, 1] {
             emit(Some((i, rows[i])));
@@ -191,15 +191,17 @@ fn native_cancel_while_worker_is_blocked() {
         sync::atomic::{AtomicBool, Ordering},
         time::{Duration, Instant},
     };
-    static CANCELLED: AtomicBool = AtomicBool::new(false);
+    static ACK: AtomicBool = AtomicBool::new(false);
     fn stalled(
         _: &mut dyn FnMut(folder_meter::progress::Change),
+        stop: &AtomicBool,
     ) -> folder_meter::binding::Check<folder_meter::snapshot::Outcome> {
         let start = Instant::now();
-        while !CANCELLED.load(Ordering::Acquire) && start.elapsed() < Duration::from_secs(3) {
+        while !stop.load(Ordering::Acquire) && start.elapsed() < Duration::from_secs(3) {
             std::thread::sleep(Duration::from_millis(5));
         }
-        Err("worker returned before cancellation")
+        ACK.store(stop.load(Ordering::Acquire), Ordering::Release);
+        Err("worker stopped")
     }
     // SAFETY: our own invisible STATIC window. No sent input, foreign windows
     // or disk access. A blocking loop would see the worker error instead.
@@ -221,9 +223,14 @@ fn native_cancel_while_worker_is_blocked() {
         .unwrap();
         PostMessageW(Some(h), WM_KEYDOWN, WPARAM(27), LPARAM(0)).unwrap();
         let result = message_loop(h, Some(stalled));
-        CANCELLED.store(true, Ordering::Release);
+
         result.unwrap();
         assert!(!IsWindow(Some(h)).as_bool());
+        let start = Instant::now();
+        while !ACK.load(Ordering::Acquire) && start.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(ACK.load(Ordering::Acquire));
     }
 }
 

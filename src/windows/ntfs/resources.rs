@@ -1,4 +1,5 @@
 //! Test process only. Excludes parallel tests, directory setup and cleanup.
+use super::super::load::cpu_ticks;
 use super::*;
 use windows::Win32::System::{ProcessStatus::*, Threading::*};
 
@@ -57,24 +58,6 @@ fn sample() -> Usage {
     }
 }
 
-fn cpu_ticks() -> u64 {
-    let mut kernel = FILETIME::default();
-    let mut user = FILETIME::default();
-    // SAFETY: live process pseudo-handle, four separate FILETIME outputs.
-    unsafe {
-        GetProcessTimes(
-            GetCurrentProcess(),
-            &mut FILETIME::default(),
-            &mut FILETIME::default(),
-            &mut kernel,
-            &mut user,
-        )
-        .unwrap();
-    }
-    let ticks = |t: FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
-    ticks(kernel) + ticks(user)
-}
-
 pub(super) struct Meter {
     start: Instant,
     last: Instant,
@@ -87,7 +70,7 @@ pub(super) struct Meter {
 impl Meter {
     pub(super) fn start() -> Self {
         let before = sample();
-        let cpu = cpu_ticks();
+        let cpu = cpu_ticks().unwrap();
         let start = Instant::now();
         Self {
             start,
@@ -115,7 +98,7 @@ impl Meter {
 
     pub(super) fn finish(mut self, stage: &str, runs: u64) {
         self.observe();
-        let ticks = cpu_ticks() - self.cpu;
+        let ticks = cpu_ticks().unwrap() - self.cpu;
         let elapsed = self.elapsed();
         let end = sample();
         let base = self.before;
@@ -137,6 +120,13 @@ impl Meter {
             peak.handles,
             end.handles
         );
+        if stage == "scan" && elapsed >= Duration::from_secs(60) {
+            // Include the end of the last iteration. No idle time is appended.
+            assert!(
+                ticks <= 450_000_000,
+                "exceeded the one-minute scanner budget"
+            );
+        }
         assert!(end.handles <= base.handles + 2, "handle growth");
         assert!(
             end.private <= base.private + 4 * 1024 * 1024,

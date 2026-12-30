@@ -7,10 +7,24 @@ use folder_meter::{
     scan::{self, Cache, Reading, Schedule, Step},
     snapshot::{Builder, Outcome},
 };
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+
 use windows::Win32::System::Threading::{
     GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN,
 };
+
+static UNINTERRUPTED: AtomicBool = AtomicBool::new(false);
+
+fn check_cancelled(stop: &AtomicBool) -> Check<()> {
+    if stop.load(Ordering::Acquire) {
+        Err("scan cancelled")
+    } else {
+        Ok(())
+    }
+}
+#[cfg(test)]
+thread_local! { static PAGE_ALLOCS: std::cell::Cell<u32> = const {std::cell::Cell::new(0)}; }
 
 struct Frame {
     handle: Owned,
@@ -21,11 +35,15 @@ struct Frame {
     node: usize,
 }
 impl Frame {
-    fn new(handle: Owned, entry: Entry, node: usize) -> Self {
+    fn new(handle: Owned, entry: Entry, node: usize, spare: Option<Box<Page>>) -> Self {
         Self {
             handle,
             entry,
-            page: Box::new(Page([0; 16384])),
+            page: spare.unwrap_or_else(|| {
+                #[cfg(test)]
+                PAGE_ALLOCS.set(PAGE_ALLOCS.get() + 1);
+                Box::new(Page([0; 16384]))
+            }),
             offset: 16384,
             first: true,
             node,
@@ -40,6 +58,7 @@ impl Frame {
         } else {
             FileIdExtdDirectoryInfo
         };
+        // Also clears any unused tail on a page recycled from another directory.
         self.page.0.fill(0);
         // SAFETY: this cursor owns the only enumerator on a synchronous handle.
         let result = unsafe {
@@ -97,10 +116,11 @@ fn validate_directory(h: &Owned, stamp: Entry, volume: u64) -> Check<()> {
 fn discover(parent: &Owned, slot: usize, vol: u64) -> Check<Entry> {
     let name = NAMES[slot];
     let entry = lookup(parent, name, true)?;
-    let wide: Vec<_> = name.encode_utf16().collect();
+    let mut buf = [0; 256];
+    let wide = wide_name(name, &mut buf)?;
     let meta = native_open(Request::Metadata {
         parent: Some(parent),
-        name: &wide,
+        name: wide,
         directory: true,
     })?;
     let stamp = observe(&meta, entry, vol, true)?;
@@ -122,27 +142,38 @@ fn confirm_roots(parent: &Owned, vol: u64, anchors: &[Entry; 3]) -> Check<()> {
 
 struct Branch {
     stack: Vec<Frame>,
+    // Only the buffer survives a pop, never the handle, name or cursor.
+    // Having a spare implies the stack is below its depth limit.
+    spare: Option<Box<Page>>,
     visited: u32,
 }
 impl Branch {
     fn start(parent: &Owned, slot: usize, vol: u64, entry: Entry) -> Check<Self> {
         let name = NAMES[slot];
-        let wide: Vec<_> = name.encode_utf16().collect();
+        let mut buf = [0; 256];
+        let wide = wide_name(name, &mut buf)?;
         let meta = native_open(Request::Metadata {
             parent: Some(parent),
-            name: &wide,
+            name: wide,
             directory: true,
         })?;
         validate_directory(&meta, entry, vol)?;
         let h = for_listing(&meta)?;
         verify(parent, &h, name, true, vol, entry)?;
         Ok(Self {
-            stack: vec![Frame::new(h, entry, slot + 1)],
+            stack: vec![Frame::new(h, entry, slot + 1, None)],
+            spare: None,
             visited: 0,
         })
     }
 
     fn revalidate(&self, s: &Session<'_>) -> Check<()> {
+        // Use the live change event as an interruptible wait. The meter
+        // releases its lock first. Always revalidate identities after waiting.
+        let delay = super::load::delay()?;
+        if !delay.is_zero() {
+            s.watch.wait(delay.as_millis() as u32)?;
+        }
         s.boundary()?;
         for ancestor in &self.stack {
             ancestor.validate(s.volume)?;
@@ -164,7 +195,7 @@ impl Branch {
                 let frame = self.stack.last_mut().ok_or("lost cursor")?;
                 if !frame.refill()? {
                     frame.validate(s.volume)?;
-                    self.stack.pop();
+                    self.spare = self.stack.pop().map(|old| old.page);
                     continue;
                 }
             }
@@ -223,7 +254,8 @@ impl Branch {
                     Some(b) => b.enter(current.node, name)?,
                     None => 0,
                 };
-                self.stack.push(Frame::new(listing, entry, node));
+                self.stack
+                    .push(Frame::new(listing, entry, node, self.spare.take()));
                 return Ok(Step::Enter);
             }
             let stat = info!(h, FileStandardInfo, FILE_STANDARD_INFO);
@@ -250,6 +282,7 @@ impl Branch {
 
 /// A session cannot outlive its one-shot watch. No cached paths or open files.
 struct Session<'a> {
+    stop: &'a AtomicBool,
     root: &'a Owned,
     volume: u64,
     root_id: [u8; 16],
@@ -262,7 +295,8 @@ struct Session<'a> {
     cache: Option<Cache<3>>,
 }
 impl<'a> Session<'a> {
-    fn start(root: &'a Owned, target: Option<Volume>) -> Check<Self> {
+    fn start(root: &'a Owned, target: Option<Volume>, stop: &'a AtomicBool) -> Check<Self> {
+        check_cancelled(stop)?;
         let started = Instant::now();
         if let Some(expected) = target {
             volume::verify(expected)?;
@@ -274,14 +308,16 @@ impl<'a> Session<'a> {
         let lab = observe(&meta, lab, volume, true)?;
         verify(root, &meta, LAB, true, volume, lab)?;
         let folder = for_listing(&meta)?;
-        let anchors = [
-            discover(&folder, 0, volume)?,
-            discover(&folder, 1, volume)?,
-            discover(&folder, 2, volume)?,
-        ];
+        let anchor = |slot| {
+            check_cancelled(stop)?;
+            discover(&folder, slot, volume)
+        };
+        let anchors = [anchor(0)?, anchor(1)?, anchor(2)?];
+        check_cancelled(stop)?;
         let watch = Watch::start(&meta)?;
         confirm_roots(&folder, volume, &anchors)?;
         let s = Self {
+            stop,
             root,
             volume,
             root_id: id.FileId.Identifier,
@@ -297,6 +333,7 @@ impl<'a> Session<'a> {
         Ok(s)
     }
     fn check(&self) -> Check<()> {
+        check_cancelled(self.stop)?;
         if self.started.elapsed() >= Duration::from_secs(12) {
             return Err("lab deadline");
         }
@@ -304,6 +341,7 @@ impl<'a> Session<'a> {
     }
     // Check once per directory page and before delivery, not for each file.
     fn boundary(&self) -> Check<()> {
+        check_cancelled(self.stop)?;
         if let Some(expected) = self.target {
             volume::verify(expected)?;
         }
@@ -376,6 +414,7 @@ impl<'a> Session<'a> {
             },
             ready,
         )?;
+        self.check()?;
         confirm_roots(&self.folder, self.volume, &self.anchors)?;
         self.boundary()?;
         cache.save(start, rows);
@@ -384,25 +423,34 @@ impl<'a> Session<'a> {
     }
 }
 
-// Retry only a reported change during a cold calculation. Do not retry
-// loss of observation, identity mismatch, access errors or cache validation.
+#[cfg(test)]
 fn cold<'a>(
     root: &'a Owned,
     target: Option<Volume>,
     outline: Option<&mut Builder>,
     emit: impl FnMut(Option<(usize, Reading)>),
 ) -> Check<(Session<'a>, [Reading; 3])> {
-    cold_with(root, target, Schedule::default(), outline, emit)
+    cold_with(
+        root,
+        target,
+        &UNINTERRUPTED,
+        Schedule::default(),
+        outline,
+        emit,
+    )
 }
 
+// Retry only a reported change during a cold calculation. Do not retry
+// loss of observation, identity mismatch, access errors or cache validation.
 fn cold_with<'a>(
     root: &'a Owned,
     target: Option<Volume>,
+    stop: &'a AtomicBool,
     schedule: Schedule,
     mut outline: Option<&mut Builder>,
     mut emit: impl FnMut(Option<(usize, Reading)>),
 ) -> Check<(Session<'a>, [Reading; 3])> {
-    let mut session = Session::start(root, target)?;
+    let mut session = Session::start(root, target, stop)?;
     let start = session.started;
     let identity = |s: &Session<'_>| (s.root_id, s.volume, s.lab.id, s.anchors.map(|e| e.id));
     let original = identity(&session);
@@ -425,11 +473,12 @@ fn cold_with<'a>(
                 }
                 emit(None);
                 drop(session);
+                check_cancelled(stop)?;
                 std::thread::sleep(Duration::from_millis(150));
                 if start.elapsed() >= Duration::from_secs(12) {
                     return Err("lab deadline");
                 }
-                session = Session::start(root, target)?;
+                session = Session::start(root, target, stop)?;
                 session.started = start;
                 if original != identity(&session) {
                     return Err("lab replaced");
@@ -442,45 +491,57 @@ fn cold_with<'a>(
 }
 
 pub fn measure() -> Check<()> {
-    scan_lab(None, &mut |_| {}).map(|_| ())
+    scan_lab(None, &mut |_| {}, &UNINTERRUPTED).map(|_| ())
 }
-pub fn report(emit: &mut dyn FnMut(folder_meter::progress::Change)) -> Check<Outcome> {
+pub fn report(
+    emit: &mut dyn FnMut(folder_meter::progress::Change),
+    stop: &AtomicBool,
+) -> Check<Outcome> {
     let mut b = Builder::lab();
-    let rows = scan_lab(Some(&mut b), emit)?;
+    let rows = scan_lab(Some(&mut b), emit, stop)?;
     b.finish_report(rows)
 }
 fn scan_lab(
     outline: Option<&mut Builder>,
     emit: &mut dyn FnMut(folder_meter::progress::Change),
+    stop: &AtomicBool,
 ) -> Check<[Reading; 3]> {
     // SAFETY: applies to this diagnostic worker only, which exits after the run.
     unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN) }
         .map_err(|_| "background priority")?;
     let started = Instant::now();
+    check_cancelled(stop)?;
     let (target, root) = lab_root()?;
     let console = outline.is_none();
-    let (mut session, rows) = cold(&root, Some(target), outline, |event| {
-        emit(event);
-        if !console {
-            return;
-        }
-        let Some((i, r)) = event else {
-            println!(
-                "Дерево изменилось. Предварительные числа отозваны. Повторный расчёт через 150 мс."
-            );
-            return;
-        };
-        let text = match r.size {
-            Size::Complete(n) => format!("{} ({n} B)", format_bytes(n, Language::Ru)),
-            Size::Partial(n) => format!(
-                "частично, учтено {n} Б, пропусков {}, нет доступа {}, жёстких ссылок {}",
-                r.skipped, r.denied, r.hard_links
-            ),
-            Size::Denied => "нет доступа".into(),
-            _ => String::from("лимит"),
-        };
-        println!("+{:?}  {}  {text}", started.elapsed(), NAMES[i]);
-    })?;
+    let (mut session, rows) = cold_with(
+        &root,
+        Some(target),
+        stop,
+        Schedule::default(),
+        outline,
+        |event| {
+            emit(event);
+            if !console {
+                return;
+            }
+            let Some((i, r)) = event else {
+                println!(
+                    "Дерево изменилось. Предварительные числа отозваны. Повторный расчёт через 150 мс."
+                );
+                return;
+            };
+            let text = match r.size {
+                Size::Complete(n) => format!("{} ({n} B)", format_bytes(n, Language::Ru)),
+                Size::Partial(n) => format!(
+                    "частично, учтено {n} Б, пропусков {}, нет доступа {}, жёстких ссылок {}",
+                    r.skipped, r.denied, r.hard_links
+                ),
+                Size::Denied => "нет доступа".into(),
+                _ => String::from("лимит"),
+            };
+            println!("+{:?}  {}  {text}", started.elapsed(), NAMES[i]);
+        },
+    )?;
     if rows.iter().all(|r| matches!(r.size, Size::Complete(_))) {
         let now = Instant::now();
         let (again, hit) = session.read(|_, _| {})?;
@@ -706,7 +767,7 @@ mod tests {
                 .read(|_, _| panic!("reused previous result"))
                 .is_err()
         );
-        assert!(Session::start(&root, None).is_err());
+        assert!(Session::start(&root, None, &UNINTERRUPTED).is_err());
         println!("LAB_FS substituted_root stale_cursor=false cache_rejected=true");
     }
 
@@ -716,7 +777,7 @@ mod tests {
         let root = f.handle();
         let entry = lookup(&root, LAB, true).unwrap();
         let attributes = open(Some(&root), LAB, true).unwrap();
-        let mut frame = Frame::new(attributes, entry, 0);
+        let mut frame = Frame::new(attributes, entry, 0, None);
         assert_eq!(frame.refill(), Err(DENIED));
         println!("LAB_FS attributes_only listing=denied");
     }
@@ -766,14 +827,14 @@ mod tests {
     fn native_ordinary_file_cannot_replace_directory_for_listing() {
         let mut f = Fixture::create("type");
         let root = f.handle();
-        let session = Session::start(&root, None).unwrap();
+        let session = Session::start(&root, None, &UNINTERRUPTED).unwrap();
         let first = f.branch(0);
         let moved = f.root.join("saved");
         fs::rename(&first, &moved).unwrap();
         f.dirs.push(moved);
         f.write(first, 4096);
         assert!(Branch::start(&session.folder, 0, session.volume, session.anchors[0]).is_err());
-        assert!(Session::start(&root, None).is_err());
+        assert!(Session::start(&root, None, &UNINTERRUPTED).is_err());
     }
 
     #[test]
@@ -792,6 +853,64 @@ mod tests {
         assert_eq!(snapshot.folders()[4].name(), name);
         assert_eq!(snapshot.folders()[4].total(), bytes);
         println!("LAB_FS unicode long_path=true");
+    }
+
+    #[test]
+    fn native_siblings_reuse_a_single_clean_page() {
+        let mut f = Fixture::create("reuse");
+        let parent = f.branch(0);
+        let mut expected = 0;
+        for i in 0..64 {
+            let folder = f.dir(&parent, &format!("dir{i:02}"));
+            if i % 2 == 0 {
+                expected += f.write(folder.join("data.bin"), 4096);
+            }
+            drop(fs::read_dir(folder).unwrap());
+        }
+        let root = f.handle();
+        PAGE_ALLOCS.set(0);
+        let mut outline = Builder::lab();
+        let (_session, rows) = cold(&root, None, Some(&mut outline), |row| {
+            if row.is_none() {
+                PAGE_ALLOCS.set(0);
+            }
+        })
+        .unwrap();
+        assert_eq!(rows[0].visited, 96);
+        assert_eq!(rows[0].size, Size::Complete(expected));
+        let snapshot = outline.finish(rows).unwrap();
+        assert_eq!(snapshot.folders()[1].children().len(), 64);
+        assert_eq!(
+            snapshot.folders()[4..]
+                .iter()
+                .filter(|n| n.total() == 0)
+                .count(),
+            32
+        );
+        assert_eq!(PAGE_ALLOCS.get(), 4); // 3 root pages + 1 sibling page.
+        println!("LAB_PAGES directories=67 allocations=4 entries=96");
+    }
+
+    #[test]
+    fn native_cancellation_revokes_session_and_warm_cache() {
+        let f = Fixture::create("cancel");
+        let root = f.handle();
+        let stop = AtomicBool::new(false);
+        let (mut session, _) =
+            cold_with(&root, None, &stop, Schedule::default(), None, |_| {}).unwrap();
+        stop.store(true, Ordering::Release);
+        assert_eq!(
+            session.read(|_, _| panic!("cancelled")),
+            Err("scan cancelled")
+        );
+        assert_eq!(
+            session.read(|_, _| panic!("revoked")),
+            Err("session revoked")
+        );
+        assert!(matches!(
+            Session::start(&root, None, &stop),
+            Err("scan cancelled")
+        ));
     }
 
     #[test]
@@ -866,11 +985,27 @@ mod tests {
         meter.finish("scan", runs);
         let mut meter = resources::Meter::start();
         for _ in 0..100 {
-            let session = Session::start(&root, target).unwrap();
+            let session = Session::start(&root, target, &UNINTERRUPTED).unwrap();
             meter.observe();
             drop(session);
         }
         meter.finish("watch_drop", 100);
+        let mut meter = resources::Meter::start();
+        for _ in 0..100 {
+            let stop = AtomicBool::new(false);
+            let mut delivered = 0;
+            let result = cold_with(&root, target, &stop, Schedule::default(), None, |event| {
+                if let Some((i, _)) = event {
+                    assert_eq!(i, 1);
+                    delivered += 1;
+                    meter.observe();
+                    stop.store(true, Ordering::Release);
+                }
+            });
+            assert!(matches!(result, Err("scan cancelled")));
+            assert_eq!(delivered, 1);
+        }
+        meter.finish("cancel", 100);
         println!("LAB_RES done");
     }
 
@@ -903,15 +1038,21 @@ mod tests {
                 let start = Instant::now();
                 let mut order = Vec::with_capacity(3);
                 let mut resets = 0;
-                let (mut session, rows) =
-                    cold_with(&root, target, plans[plan], None, |event| match event {
+                let (mut session, rows) = cold_with(
+                    &root,
+                    target,
+                    &UNINTERRUPTED,
+                    plans[plan],
+                    None,
+                    |event| match event {
                         Some((i, _)) => order.push((i, start.elapsed())),
                         None => {
                             order.clear();
                             resets += 1;
                         }
-                    })
-                    .unwrap();
+                    },
+                )
+                .unwrap();
                 let elapsed = start.elapsed();
                 assert_eq!(
                     rows.map(|r| r.size),
@@ -1001,14 +1142,21 @@ mod tests {
         use folder_meter::progress::{Job, Update};
         let (wake, wait) = std::sync::mpsc::channel();
         let mut job = Job::start(
-            |emit| {
+            |emit, stop| {
                 let mut f = Fixture::create("channel");
                 let parent = f.branch(0);
                 let dir = f.dir(&parent, "Projects");
                 let expected = f.write(dir.join("data.txt"), 16384);
                 let root = f.handle();
                 let mut builder = Builder::lab();
-                let (_session, rows) = cold(&root, None, Some(&mut builder), emit)?;
+                let (_session, rows) = cold_with(
+                    &root,
+                    None,
+                    stop,
+                    Schedule::default(),
+                    Some(&mut builder),
+                    emit,
+                )?;
                 let snapshot = builder.finish(rows)?;
                 assert_eq!(snapshot.folders()[1].total(), expected);
                 Ok(Outcome::Full(snapshot))
@@ -1134,7 +1282,7 @@ mod tests {
         assert!(matches!(result, Err("drive changed")));
         assert_eq!(delivered, 1);
         assert!(matches!(
-            Session::start(&root, Some(original)),
+            Session::start(&root, Some(original), &UNINTERRUPTED),
             Err("drive changed")
         ));
     }
@@ -1202,7 +1350,7 @@ mod tests {
         fs::hard_link(original, &alias).unwrap();
         f.files.push(alias);
         let root = f.handle();
-        let mut session = Session::start(&root, None).unwrap();
+        let mut session = Session::start(&root, None, &UNINTERRUPTED).unwrap();
         for _ in 0..2 {
             let (rows, hit) = session.read(|_, _| {}).unwrap();
             assert!(!hit);

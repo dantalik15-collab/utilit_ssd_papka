@@ -20,11 +20,23 @@ const DENIED: &str = "access denied";
 const LAB: &str = "FolderMeterLab";
 const SAMPLE: &str = "sample.bin";
 
+// Fixed lab names and the validated volume root fit in the native-open
+// buffer. Never truncate UTF-16 or allocate per root recheck.
+fn wide_name<'a>(name: &str, buf: &'a mut [u16; 256]) -> Check<&'a [u16]> {
+    let mut len = 0;
+    for unit in name.encode_utf16() {
+        *buf.get_mut(len).ok_or("length")? = unit;
+        len += 1;
+    }
+    Ok(&buf[..len])
+}
+
 fn open(parent: Option<&Owned>, name: &str, directory: bool) -> Check<Owned> {
     if parent.is_some() && !matches!((name, directory), (LAB, true) | (SAMPLE, false)) {
         return Err("unexpected component");
     }
-    let name = &name.encode_utf16().collect::<Vec<_>>();
+    let mut buf = [0; 256];
+    let name = wide_name(name, &mut buf)?;
     native_open(Request::Metadata {
         parent,
         name,
@@ -170,6 +182,8 @@ macro_rules! info {
 }
 #[path = "ntfs/cloud.rs"]
 pub mod cloud;
+#[path = "ntfs/load.rs"]
+mod load;
 #[path = "ntfs/tree.rs"]
 pub mod tree;
 #[path = "ntfs/watch.rs"]
@@ -215,12 +229,15 @@ fn reopen(meta: &Owned, watch: bool) -> Check<Owned> {
 struct Page([u8; 16384]);
 
 fn lookup(parent: &Owned, name: &str, dir: bool) -> Check<Entry> {
-    let expected: Vec<_> = name.encode_utf16().collect();
+    let mut buf = [0; 256];
+    let expected = wide_name(name, &mut buf)?;
     let mut page = Page([0; 16384]);
     let mut class = FileIdExtdDirectoryRestartInfo;
     // A hard cap limits accidental work on a non-lab volume.
-    for _ in 0..4 {
-        page.0.fill(0);
+    for index in 0..4 {
+        if index != 0 {
+            page.0.fill(0);
+        }
         // SAFETY: aligned, initialized, bounded, and parsed only on success.
         unsafe {
             GetFileInformationByHandleEx(
@@ -237,7 +254,7 @@ fn lookup(parent: &Owned, name: &str, dir: bool) -> Check<Entry> {
                 "entry missing or enumeration failed"
             }
         })?;
-        if let Some(e) = records::find(&page.0, &expected).map_err(|_| "invalid directory data")? {
+        if let Some(e) = records::find(&page.0, expected).map_err(|_| "invalid directory data")? {
             if !e.allowed(dir) {
                 return Err("excluded before open");
             }
@@ -332,6 +349,18 @@ fn measure_lab(root: &Owned) -> Check<u64> {
 mod tests {
     use super::*;
     use std::{fs::OpenOptions, os::windows::fs::OpenOptionsExt};
+    #[test]
+    fn native_fixed_buffer_rejects_split_surrogates_without_truncating() {
+        let mut buf = [0; 256];
+        let exact = format!("{}📁", "x".repeat(254));
+        assert_eq!(
+            wide_name(&exact, &mut buf).unwrap(),
+            exact.encode_utf16().collect::<Vec<_>>()
+        );
+        assert_eq!(wide_name(&format!("x{exact}"), &mut buf), Err("length"));
+        assert_eq!(wide_name("D", &mut buf).unwrap(), &[68]);
+    }
+
     #[test]
     fn native_hosted_runner_volume_metadata() {
         // CI only. Open the root of the runner's checkout drive for metadata.
