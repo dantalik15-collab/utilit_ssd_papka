@@ -28,3 +28,6 @@ path = "tools/perf_model.rs"
 lto = "thin"
 strip = "symbols"
 codegen-units = 1
+
+[target.'cfg(windows)'.dev-dependencies]
+windows = { version = "=0.101.0", features = ["Win32_System_ProcessStatus"] }

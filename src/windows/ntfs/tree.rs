@@ -75,7 +75,8 @@ fn observe(h: &Owned, mut entry: Entry, volume: u64, directory: bool) -> Check<E
     if directory {
         #[cfg(test)]
         if entry.change != basic.ChangeTime {
-            eprintln!("LAB_DIRECTORY parent time differs from handle");
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| eprintln!("LAB_DIRECTORY parent time differs from handle"));
         }
         entry.change = basic.ChangeTime;
     } else if basic.ChangeTime != entry.change {
@@ -502,6 +503,10 @@ fn scan_lab(
 }
 
 #[cfg(test)]
+#[path = "resources.rs"]
+mod resources;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::{
@@ -787,6 +792,86 @@ mod tests {
         assert_eq!(snapshot.folders()[4].name(), name);
         assert_eq!(snapshot.folders()[4].total(), bytes);
         println!("LAB_FS unicode long_path=true");
+    }
+
+    #[test]
+    fn native_resource_profile() {
+        if !resources::isolated() {
+            return;
+        }
+        let mut f = Fixture::create("resources");
+        let parent = f.branch(0);
+        let mut deep = parent.clone();
+        for _ in 0..16 {
+            deep = f.dir(&deep, "a");
+        }
+        let mut big = 0;
+        for i in 0..512 {
+            big += f.write(deep.join(format!("item-{i:03}")), 4096);
+        }
+        for i in 0..48 {
+            f.dir(&parent, &format!("z{i:02}"));
+        }
+        let small = f.write(f.branch(1).join("small.bin"), 4096);
+        // Finish creation-time updates on deep directories before the watch.
+        for path in f.dirs.iter().rev() {
+            drop(fs::read_dir(path).unwrap());
+        }
+        let root = f.handle();
+        let hosted = std::env::var("FOLDER_METER_CHECK_RUNNER_VOLUME").as_deref() == Ok("1");
+        let target = hosted.then(|| device().expect("runner drive"));
+        // SAFETY: only the dedicated test worker enters background mode.
+        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN).unwrap() };
+        let scan = |meter: &mut resources::Meter| {
+            let mut outline = Builder::lab();
+            let (mut session, rows) = cold(&root, target, Some(&mut outline), |row| {
+                if matches!(row, Some((1, _))) {
+                    meter.observe();
+                }
+            })
+            .unwrap();
+            assert_eq!(
+                rows.map(|r| r.size),
+                [
+                    Size::Complete(big),
+                    Size::Complete(small),
+                    Size::Complete(0)
+                ]
+            );
+            assert_eq!(rows.map(|r| r.visited), [576, 1, 0]);
+            assert_eq!(
+                session.read(|_, _| panic!("expected hit")).unwrap(),
+                (rows, true)
+            );
+            session.boundary().unwrap();
+            drop(session);
+            assert_eq!(outline.finish(rows).unwrap().folders().len(), 68);
+        };
+        let mut warm = resources::Meter::start();
+        for _ in 0..3 {
+            scan(&mut warm);
+        }
+        let duration = Duration::from_secs(if hosted && !cfg!(debug_assertions) {
+            60
+        } else {
+            1
+        });
+        let mut meter = resources::Meter::start();
+        let mut runs = 0;
+        while meter.elapsed() < duration {
+            scan(&mut meter);
+            runs += 1;
+            meter.observe();
+        }
+        meter.finish("scan", runs);
+        let mut meter = resources::Meter::start();
+        for _ in 0..100 {
+            let session = Session::start(&root, target).unwrap();
+            meter.observe();
+            drop(session);
+        }
+        meter.finish("watch_drop", 100);
+        println!("LAB_RES done");
     }
 
     #[test]
