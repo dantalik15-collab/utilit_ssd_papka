@@ -15,6 +15,7 @@ pub struct Folder {
     children: Vec<usize>,
     direct: u128,
     total: u128,
+    files: u32,
 }
 
 impl Folder {
@@ -25,6 +26,7 @@ impl Folder {
             children: Vec::new(),
             direct: 0,
             total: 0,
+            files: 0,
         }
     }
     pub fn name(&self) -> &str {
@@ -32,6 +34,10 @@ impl Folder {
     }
     pub fn total(&self) -> u128 {
         self.total
+    }
+    /// All accepted files in this subtree, including zero allocation.
+    pub fn files(&self) -> u32 {
+        self.files
     }
     pub fn direct(&self) -> u128 {
         self.direct
@@ -96,10 +102,12 @@ impl Builder {
             return Err("outside report roots");
         }
         let node = self.0.get_mut(folder).ok_or("snapshot folder")?;
+        let files = node.files.checked_add(1).ok_or("snapshot overflow")?;
         node.direct = node
             .direct
             .checked_add(bytes.into())
             .ok_or("snapshot overflow")?;
+        node.files = files;
         Ok(())
     }
 
@@ -120,7 +128,12 @@ impl Builder {
                 .checked_add(node.direct)
                 .ok_or("snapshot overflow")?;
             let total = node.total;
+            let files = node.files;
             let (parent, _) = node.parent.ok_or("snapshot parent")?;
+            self.0[parent].files = self.0[parent]
+                .files
+                .checked_add(files)
+                .ok_or("snapshot overflow")?;
             self.0[parent].total = self.0[parent]
                 .total
                 .checked_add(total)

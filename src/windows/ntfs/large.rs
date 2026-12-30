@@ -93,6 +93,7 @@ pub(super) fn run(hosted: bool) {
         drop(session);
         let snapshot = outline.finish(rows).unwrap();
         assert_eq!(snapshot.folders().len(), 1004);
+        assert_eq!(snapshot.folders()[1].files(), 100_000);
         assert_eq!(snapshot.folders()[1].total(), expected);
         assert_eq!(snapshot.folders()[1].children().len(), 10);
         assert!(snapshot.folders()[4..].iter().all(|node| node.direct() > 0));

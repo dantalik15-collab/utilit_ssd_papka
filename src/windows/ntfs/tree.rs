@@ -586,6 +586,9 @@ fn scan_lab(
 }
 
 #[cfg(test)]
+#[path = "flat.rs"]
+mod flat;
+#[cfg(test)]
 #[path = "large.rs"]
 mod large;
 #[cfg(test)]
@@ -636,6 +639,9 @@ mod tests {
             self.files.push(path.clone());
             file.write_all(&vec![23; n]).unwrap();
             drop(file);
+            Self::allocation(&path)
+        }
+        pub(super) fn allocation(path: &Path) -> u128 {
             let h = Owned(HANDLE(
                 OpenOptions::new()
                     .access_mode(FILE_READ_ATTRIBUTES.0)
@@ -952,6 +958,11 @@ mod tests {
             return;
         }
         let hosted = std::env::var("FOLDER_METER_CHECK_RUNNER_VOLUME").as_deref() == Ok("1");
+        if resources::flat_child() {
+            flat::run(hosted);
+            println!("LAB_RES done");
+            return;
+        }
         if resources::large_child() {
             large::run(hosted);
             println!("LAB_RES done");
@@ -1008,6 +1019,7 @@ mod tests {
         for _ in 0..3 {
             scan(&mut warm);
         }
+        drop(warm);
         let duration = Duration::from_secs(if hosted && !cfg!(debug_assertions) {
             60
         } else {

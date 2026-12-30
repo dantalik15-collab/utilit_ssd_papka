@@ -94,3 +94,21 @@ fn summary_validates_local_sums_even_when_another_root_is_denied() {
     r[0].denied = u32::MAX;
     assert!(Builder::lab().finish_report(r).is_err());
 }
+
+#[test]
+fn subtree_counts_distinguish_zero_allocation_from_empty_folders() {
+    let mut b = Builder::lab();
+    let deep = b.enter(1, &name("sub")).unwrap();
+    let empty = b.enter(deep, &name("empty")).unwrap();
+    for (id, bytes) in [(deep, 0), (2, 0), (deep, 0), (1, 4096)] {
+        b.add_file(id, bytes).unwrap();
+    }
+    let snapshot = b.finish(rows(4096, 0)).unwrap();
+    let f = snapshot.folders();
+    assert_eq!(
+        (f[0].files(), f[1].files(), f[2].files(), f[3].files()),
+        (4, 3, 1, 0)
+    );
+    assert_eq!((f[deep].total(), f[deep].files()), (0, 2));
+    assert_eq!((f[empty].total(), f[empty].files()), (0, 0));
+}

@@ -515,16 +515,26 @@ impl Canvas {
             let line = if let Some(id) = r.child(v, v.row) {
                 let selected = &r.snapshot.folders()[id];
                 let count = folder.children().len();
-                let mut line = format!("{} из {}   ·   {} Б", v.row + 1, count, selected.total());
+                let mut line = format!(
+                    "{} из {}  ·  {} Б  ·  Файлов {}",
+                    v.row + 1,
+                    count,
+                    selected.total(),
+                    selected.files()
+                );
                 if v.folder.is_some() {
                     line.push_str(&format!(
-                        "   ·   Файлы здесь  {}",
+                        "  ·  Здесь {}",
                         format_bytes(folder.direct(), Language::Ru)
                     ));
                 }
                 line
             } else {
-                format!("Файлы в этой папке   ·   {} Б", folder.direct())
+                format!(
+                    "В этой папке  ·  {} Б  ·  Файлов {}",
+                    folder.direct(),
+                    folder.files()
+                )
             };
             self.text(details, &line, muted, 14, false);
             self.text(
