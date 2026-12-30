@@ -144,7 +144,13 @@ impl Notice {
             "snapshot folder limit" | "lab deadline" => {
                 "Превышен лимит числа папок или времени измерения."
             }
-            _ => "Снимок отменён. Проверьте тестовый набор и сообщение в консоли.",
+            "entry missing or enumeration failed" | "entry not found" => {
+                "Не найдены контрольные папки. Проверьте тестовый набор."
+            }
+            "not local" | "not fixed" | "device" | "unknown volume" | "NTFS required" => {
+                "Нужен локальный фиксированный том NTFS под буквой D."
+            }
+            _ => "Проверка не пройдена. После закрытия подробности будут в консоли.",
         };
         let mut level = Level::try_new(1, 3, 1024)?;
         for i in 0..3 {
@@ -787,6 +793,7 @@ fn message_loop(h: HWND, report: Option<Scan>) -> Result<()> {
     unsafe {
         let mut msg = MSG::default();
         let mut active = report.map(Active::start).transpose()?;
+        let mut stopped = None;
         loop {
             let was_busy = active.is_some();
             if let Some(work) = &mut active {
@@ -811,7 +818,7 @@ fn message_loop(h: HWND, report: Option<Scan>) -> Result<()> {
                         let notice = match update {
                             Update::Summary(rows) => Notice::summary(rows),
                             Update::Stopped(reason) => {
-                                eprintln!("STOP: {reason}");
+                                stopped = Some(reason);
                                 Notice::stopped(reason)
                             }
                             _ => None,
@@ -831,12 +838,12 @@ fn message_loop(h: HWND, report: Option<Scan>) -> Result<()> {
                     continue;
                 }
                 if msg.message == WM_QUIT {
-                    return Ok(());
+                    break;
                 }
             } else {
                 match GetMessageW(&mut msg, None, 0, 0).0 {
                     -1 => return Err(windows::core::Error::from_thread()),
-                    0 => return Ok(()),
+                    0 => break,
                     _ => {}
                 }
             }
@@ -850,6 +857,7 @@ fn message_loop(h: HWND, report: Option<Scan>) -> Result<()> {
                     && msg.lParam.0 & (1 << 30) == 0
                     && !was_busy
                 {
+                    stopped = None;
                     reset_view();
                     let _ = InvalidateRect(Some(h), None, false);
                     let _ = UpdateWindow(h);
@@ -860,6 +868,13 @@ fn message_loop(h: HWND, report: Option<Scan>) -> Result<()> {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+        // Never block a visible UI on a redirected console. Preserve a
+        // failure exit code unless the user requested a fresh scan.
+        if let Some(reason) = stopped {
+            eprintln!("STOP: {reason}");
+            return Err(windows::core::Error::from_hresult(E_FAIL));
+        }
+        Ok(())
     }
 }
 

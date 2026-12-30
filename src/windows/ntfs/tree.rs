@@ -421,8 +421,12 @@ fn scan_lab(
         .map_err(|_| "background priority")?;
     let started = Instant::now();
     let (target, root) = lab_root()?;
+    let console = outline.is_none();
     let (mut session, rows) = cold(&root, Some(&target), outline, |event| {
         emit(event);
+        if !console {
+            return;
+        }
         let Some((i, r)) = event else {
             println!(
                 "Дерево изменилось. Предварительные числа отозваны. Повторный расчёт через 150 мс."
@@ -446,14 +450,18 @@ fn scan_lab(
         if !hit || rows != again {
             return Err("cache mismatch");
         }
-        println!(
-            "Повтор с проверкой корня без обхода потомков за {:?}",
-            now.elapsed()
-        );
+        if console {
+            println!(
+                "Повтор с проверкой корня без обхода потомков за {:?}",
+                now.elapsed()
+            );
+        }
     }
     session.publishable()?;
     drop(session);
-    println!("Снимок завершён. Дальнейшие изменения не отслеживаются.");
+    if console {
+        println!("Снимок завершён. Дальнейшие изменения не отслеживаются.");
+    }
     Ok(rows)
 }
 
@@ -697,6 +705,24 @@ mod tests {
         f.write(first, 4096);
         assert!(Branch::start(&session.folder, 0, session.volume, session.anchors[0]).is_err());
         assert!(Session::start(&root, None).is_err());
+    }
+
+    #[test]
+    fn native_long_unicode_components_are_measured_by_handle() {
+        use std::os::windows::ffi::OsStrExt;
+        let mut f = Fixture::create("unicode");
+        let name = "Ёж📁".repeat(48);
+        let sub = f.dir(&f.branch(0), &name);
+        let file = sub.join(format!("{}.bin", "данные".repeat(22)));
+        assert!(file.as_os_str().encode_wide().count() > 260);
+        let bytes = f.write(file, 16384);
+        let root = f.handle();
+        let mut builder = Builder::lab();
+        let (_session, rows) = cold(&root, None, Some(&mut builder), |_| {}).unwrap();
+        let snapshot = builder.finish(rows).unwrap();
+        assert_eq!(snapshot.folders()[4].name(), name);
+        assert_eq!(snapshot.folders()[4].total(), bytes);
+        println!("LAB_FS unicode long_path=true");
     }
 
     #[test]
