@@ -134,6 +134,14 @@ pub(super) fn run(hosted: bool) {
     assert_eq!(delivered, [1, 2]);
     meter.finish("large_cancel", 1);
     println!("LAB_LARGE cancel entries=50176 cancel_us={cancel_us} large_row=false");
+    // SAFETY: restore this isolated worker before cleanup and the next test.
+    unsafe {
+        SetThreadPriority(
+            GetCurrentThread(),
+            windows::Win32::System::Threading::THREAD_MODE_BACKGROUND_END,
+        )
+        .unwrap()
+    };
     drop(root);
     drop(files);
     drop(f);

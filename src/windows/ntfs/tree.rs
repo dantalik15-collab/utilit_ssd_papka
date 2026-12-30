@@ -594,6 +594,9 @@ mod large;
 #[cfg(test)]
 #[path = "resources.rs"]
 mod resources;
+#[cfg(test)]
+#[path = "siblings.rs"]
+mod siblings;
 
 #[cfg(test)]
 mod tests {
@@ -965,6 +968,7 @@ mod tests {
         }
         if resources::large_child() {
             large::run(hosted);
+            siblings::run(hosted);
             println!("LAB_RES done");
             return;
         }
@@ -1089,7 +1093,7 @@ mod tests {
         // run creates its own watch and empty cache. Include retries in timing.
         let mut times = [[const { Vec::new() }; 3], [const { Vec::new() }; 3]];
         let mut retries = [0; 2];
-        let plans = [Schedule::Baseline, Schedule::default()];
+        let plans = [Schedule::ShortStart, Schedule::default()];
         for pair in 0..=samples {
             for turn in 0..2 {
                 let plan = (pair + turn) % 2;
@@ -1367,15 +1371,15 @@ mod tests {
             delivered.push(i);
             if i == 1 {
                 // The first empty sibling has been delivered. The first branch
-                // still has 16 unconsumed names in its 16 KiB page.
-                assert_eq!(ITEM_OPENS.get(), 32);
+                // still has 31 unconsumed names in its 16 KiB page.
+                assert_eq!(ITEM_OPENS.get(), 17);
                 volume::SIMULATED.set(Some(Ok(mock_volume(13))));
             }
         });
         assert!(matches!(result, Err("drive changed")));
         assert_eq!(delivered, [1]);
-        assert_eq!(ITEM_OPENS.get(), 32);
-        println!("LAB_FS paused before=32 after=32 published=false");
+        assert_eq!(ITEM_OPENS.get(), 17);
+        println!("LAB_FS paused before=17 after=17 published=false");
     }
 
     #[test]

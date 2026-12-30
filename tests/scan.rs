@@ -178,18 +178,18 @@ fn short_start_helps_small_siblings_without_stranding_medium_ones() {
         (order, rows)
     }
     let (old, expected) = measure(scan::Schedule::Baseline, 16);
-    let (new, actual) = measure(scan::Schedule::default(), 16);
+    let (new, actual) = measure(scan::Schedule::ShortStart, 16);
     assert_eq!(old, [(1, 144), (2, 144), (0, 4016)]);
     assert_eq!(new, [(1, 48), (2, 144), (0, 4016)]);
     assert_eq!(expected, actual);
-    let (new, _) = measure(scan::Schedule::default(), 60);
+    let (new, _) = measure(scan::Schedule::ShortStart, 60);
     assert_eq!(new, [(1, 92), (2, 188), (0, 4060)]);
 }
 
 #[test]
 fn suspended_scans_require_explicit_end_at_every_turn_boundary() {
     for n in [
-        0u32, 1, 16, 31, 32, 33, 96, 127, 128, 129, 1151, 1152, 1153, 10_000,
+        0u32, 1, 16, 17, 18, 31, 32, 33, 96, 127, 128, 129, 1151, 1152, 1153, 10_000,
     ] {
         let mut visits = [0; 3];
         let ends = Cell::new([false; 3]);
@@ -244,12 +244,12 @@ fn cancellation_between_siblings_prevents_resuming_a_partial_branch() {
         },
     );
     assert_eq!(result, Err("stop"));
-    assert_eq!(processed, 32);
+    assert_eq!(processed, 17);
 }
 
 #[test]
 fn equal_folders_do_not_all_wait_at_the_short_turn_boundary() {
-    for n in [31u32, 32, 33, 127] {
+    for n in [16u32, 17, 18, 31, 32, 33, 127] {
         let mut left = [n; 20];
         let count = Cell::new(0);
         let mut order = Vec::new();
@@ -266,7 +266,7 @@ fn equal_folders_do_not_all_wait_at_the_short_turn_boundary() {
             |_, _| order.push(count.get()),
         )
         .unwrap();
-        assert_eq!(order[0], if n < 32 { n } else { 32 + n });
+        assert_eq!(order[0], if n < 17 { n } else { 34 + n });
         assert_eq!(order[18], 19 * n);
         assert_eq!(order[19], 20 * n);
     }
@@ -306,7 +306,7 @@ fn paired_schedules_agree_across_mixed_levels() {
         result
     }
     for i in [
-        0, 1, 16, 31, 32, 33, 96, 127, 128, 129, 1151, 1152, 1153, 10_000,
+        0, 1, 16, 17, 18, 31, 32, 33, 96, 127, 128, 129, 1151, 1152, 1153, 10_000,
     ] {
         for j in 0..=512 {
             let sizes = [i, j, 512 - j];
@@ -351,4 +351,78 @@ fn large_tree_finishes_but_an_over_limit_neighbour_cannot_be_cached() {
     let mut cache = Cache::default();
     cache.save(Duration::ZERO, rows);
     assert!(cache.get(Duration::ZERO, true).is_none());
+}
+
+#[test]
+fn small_folder_in_any_of_three_slots_finishes_before_large_neighbours() {
+    for slot in 0..3 {
+        for files in [0, 1, 16] {
+            let mut left = [100_000; 3];
+            left[slot] = files;
+            let work = Cell::new(0);
+            let mut done = Vec::new();
+            let rows = scan::run::<3, ()>(
+                || Ok(()),
+                |i| {
+                    if left[i] == 0 {
+                        return Ok(End);
+                    }
+                    left[i] -= 1;
+                    work.set(work.get() + 1);
+                    Ok(Bytes(4096))
+                },
+                |i, _| done.push((i, work.get())),
+            )
+            .unwrap();
+            assert_eq!(done[0], (slot, 17 * slot + files));
+            assert_eq!(rows[slot].size, Size::Complete((files as u128) * 4096));
+            assert_eq!(work.get(), 200_000 + files);
+            assert_eq!(left, [0; 3]);
+        }
+    }
+}
+
+#[test]
+fn invalidation_with_two_paused_folders_cannot_publish_or_resume_them() {
+    let stop = Cell::new(false);
+    let mut visits = [0; 3];
+    let mut order = Vec::new();
+    let result = scan::run::<3, _>(
+        || if stop.get() { Err("changed") } else { Ok(()) },
+        |i| {
+            assert!(!stop.get());
+            if i == 2 && visits[i] == 16 {
+                return Ok(End);
+            }
+            visits[i] += 1;
+            Ok(Bytes(1))
+        },
+        |slot, _| {
+            order.push(slot);
+            stop.set(true);
+        },
+    );
+    assert_eq!(result, Err("changed"));
+    assert_eq!(order, [2]);
+    assert_eq!(visits, [17, 17, 16]);
+}
+
+#[test]
+fn two_branches_still_give_a_small_sibling_an_early_turn() {
+    let mut remaining = [256, 1];
+    let mut order = Vec::new();
+    let result = scan::run::<2, ()>(
+        || Ok(()),
+        |i| {
+            if remaining[i] == 0 {
+                return Ok(End);
+            }
+            remaining[i] -= 1;
+            Ok(Bytes(1))
+        },
+        |i, _| order.push(i),
+    )
+    .unwrap();
+    assert_eq!(order, [1, 0]);
+    assert_eq!(result.map(|row| row.visited), [256, 1]);
 }

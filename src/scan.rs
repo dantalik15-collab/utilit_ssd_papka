@@ -38,13 +38,14 @@ impl Default for Reading {
 pub const MAX_ENTRIES: u32 = 131_072;
 pub const MAX_DEPTH: usize = 24;
 
-/// Only the lab comparison uses the previous schedule. Both use the same
+/// All lab schedules share the same
 /// cursors, limits and mandatory end-of-directory check.
 #[derive(Clone, Copy, Debug, Default)]
 pub enum Schedule {
     Baseline,
-    #[default]
     ShortStart,
+    #[default]
+    ThreeWay,
 }
 
 /// Each callback advances an independent directory cursor by at most one entry.
@@ -66,11 +67,15 @@ pub fn run_with<const N: usize, E>(
     let mut rows = [Reading::default(); N];
     let mut bytes = [0u128; N];
     let mut remaining = N;
-    // Lend a turn to one neighbour, then finish the first folder's
-    // original budget. Splitting every folder would delay the first answer
-    // until the second round on a level of exactly 32-entry folders.
+    // Give up to three leading folders 16 entries plus a chance to
+    // confirm EOF. If the 17th call returns data, keep it and resume later.
+    // Bound the extra switches even on a level with thousands of rows.
     let (prefix, start): (&[(usize, u32)], usize) = match schedule {
-        Schedule::ShortStart if N >= 2 => (&[(0, 32), (1, 128), (0, 96)], 2),
+        Schedule::ThreeWay if N >= 3 => (
+            &[(0, 17), (1, 17), (2, 17), (0, 111), (1, 111), (2, 111)],
+            3,
+        ),
+        Schedule::ThreeWay | Schedule::ShortStart if N >= 2 => (&[(0, 32), (1, 128), (0, 96)], 2),
         _ => (&[], 0),
     };
     let turns = prefix
