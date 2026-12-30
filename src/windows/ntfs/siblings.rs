@@ -46,7 +46,7 @@ pub(super) fn run(hosted: bool) {
                     Some((slot, _)) if first.is_none() => {
                         first = Some(start.elapsed());
                         assert_eq!(slot, 2);
-                        assert_eq!(ITEM_OPENS.get(), [272, 50][plan]);
+                        assert_eq!(ITEM_OPENS.get(), [272, 80][plan]);
                     }
                     Some(_) => {}
                 },

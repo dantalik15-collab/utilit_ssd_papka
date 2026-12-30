@@ -1371,15 +1371,15 @@ mod tests {
             delivered.push(i);
             if i == 1 {
                 // The first empty sibling has been delivered. The first branch
-                // still has 31 unconsumed names in its 16 KiB page.
-                assert_eq!(ITEM_OPENS.get(), 17);
+                // still has 16 unconsumed names in its 16 KiB page.
+                assert_eq!(ITEM_OPENS.get(), 32);
                 volume::SIMULATED.set(Some(Ok(mock_volume(13))));
             }
         });
         assert!(matches!(result, Err("drive changed")));
         assert_eq!(delivered, [1]);
-        assert_eq!(ITEM_OPENS.get(), 17);
-        println!("LAB_FS paused before=17 after=17 published=false");
+        assert_eq!(ITEM_OPENS.get(), 32);
+        println!("LAB_FS paused before=32 after=32 published=false");
     }
 
     #[test]

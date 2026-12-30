@@ -244,7 +244,7 @@ fn cancellation_between_siblings_prevents_resuming_a_partial_branch() {
         },
     );
     assert_eq!(result, Err("stop"));
-    assert_eq!(processed, 17);
+    assert_eq!(processed, 32);
 }
 
 #[test]
@@ -266,7 +266,7 @@ fn equal_folders_do_not_all_wait_at_the_short_turn_boundary() {
             |_, _| order.push(count.get()),
         )
         .unwrap();
-        assert_eq!(order[0], if n < 17 { n } else { 34 + n });
+        assert_eq!(order[0], if n < 32 { n } else { 64 + n });
         assert_eq!(order[18], 19 * n);
         assert_eq!(order[19], 20 * n);
     }
@@ -356,7 +356,7 @@ fn large_tree_finishes_but_an_over_limit_neighbour_cannot_be_cached() {
 #[test]
 fn small_folder_in_any_of_three_slots_finishes_before_large_neighbours() {
     for slot in 0..3 {
-        for files in [0, 1, 16] {
+        for files in [0, 1, 16, 31] {
             let mut left = [100_000; 3];
             left[slot] = files;
             let work = Cell::new(0);
@@ -374,7 +374,7 @@ fn small_folder_in_any_of_three_slots_finishes_before_large_neighbours() {
                 |i, _| done.push((i, work.get())),
             )
             .unwrap();
-            assert_eq!(done[0], (slot, 17 * slot + files));
+            assert_eq!(done[0], (slot, 32 * slot + files));
             assert_eq!(rows[slot].size, Size::Complete((files as u128) * 4096));
             assert_eq!(work.get(), 200_000 + files);
             assert_eq!(left, [0; 3]);
@@ -404,7 +404,7 @@ fn invalidation_with_two_paused_folders_cannot_publish_or_resume_them() {
     );
     assert_eq!(result, Err("changed"));
     assert_eq!(order, [2]);
-    assert_eq!(visits, [17, 17, 16]);
+    assert_eq!(visits, [32, 32, 16]);
 }
 
 #[test]
@@ -425,4 +425,56 @@ fn two_branches_still_give_a_small_sibling_an_early_turn() {
     .unwrap();
     assert_eq!(order, [1, 0]);
     assert_eq!(result.map(|row| row.visited), [256, 1]);
+}
+
+#[test]
+fn first_result_delay_is_bounded_across_turn_boundaries() {
+    fn first(plan: scan::Schedule, mut left: [u32; 3]) -> u32 {
+        let work = Cell::new(0);
+        let mut first = None;
+        let rows = scan::run_with::<3, ()>(
+            plan,
+            || Ok(()),
+            |i| {
+                if left[i] == 0 {
+                    return Ok(End);
+                }
+                left[i] -= 1;
+                work.set(work.get() + 1);
+                Ok(Bytes(4096))
+            },
+            |_, _| {
+                first.get_or_insert(work.get());
+            },
+        )
+        .unwrap();
+        assert_eq!(rows.iter().map(|r| r.visited).sum::<u32>(), work.get());
+        assert_eq!(left, [0; 3]);
+        first.unwrap()
+    }
+    let sizes = [
+        0, 1, 16, 17, 18, 31, 32, 33, 96, 127, 128, 129, 1151, 1152, 1153, 4096,
+    ];
+    let mut outcomes = [0; 3];
+    for a in sizes {
+        for b in sizes {
+            for c in sizes {
+                let jobs = [a, b, c];
+                let old = first(scan::Schedule::ShortStart, jobs);
+                let new = first(scan::Schedule::default(), jobs);
+                assert!(new <= old + 32, "{jobs:?} delayed from {old} to {new}");
+                assert!(old <= new + 192, "{jobs:?} unexpected early delivery");
+                outcomes[match new.cmp(&old) {
+                    std::cmp::Ordering::Less => 0,
+                    std::cmp::Ordering::Equal => 1,
+                    std::cmp::Ordering::Greater => 2,
+                }] += 1;
+            }
+        }
+    }
+    println!(
+        "LAB_ORDER earlier={} same={} later={}",
+        outcomes[0], outcomes[1], outcomes[2]
+    );
+    assert!(outcomes[0] > 0 && outcomes[2] > 0);
 }
