@@ -1326,6 +1326,80 @@ mod tests {
     }
 
     #[test]
+    fn native_first_directory_notification_stages() {
+        // Distinguish delayed index updates from notifications explicitly
+        // triggered by the writer. Never infer the writer from an event.
+        let mut f = Fixture::create("stages");
+        let root_path = f.branch(0);
+        for name in ["meta-first", "list-first"] {
+            let dir = f.dir(&root_path, name);
+            f.write(dir.join("payload.bin"), 8192);
+        }
+        let root = f.handle();
+        let session = Session::start(&root, None, &UNINTERRUPTED).unwrap();
+        let branch = Branch::start(&session.folder, 0, session.volume, session.anchors[0]).unwrap();
+        let parent = &branch.stack[0].handle;
+        for name in ["meta-first", "list-first"] {
+            for pass in 1..=2 {
+                let entry = lookup(parent, name, true).unwrap();
+                let watch = Watch::start(parent).unwrap();
+                let mut first = None;
+                let mut checkpoint = |stage| {
+                    if first.is_none() {
+                        match watch.wait(10) {
+                            Ok(()) => {}
+                            Err(super::super::watch::CHANGED) => first = Some(stage),
+                            Err(reason) => panic!("unexpected notification: {reason}"),
+                        }
+                    }
+                };
+                checkpoint("before");
+                let mut buf = [0; 256];
+                let meta = native_open(Request::Metadata {
+                    parent: Some(parent),
+                    name: wide_name(name, &mut buf).unwrap(),
+                    directory: true,
+                })
+                .unwrap();
+                checkpoint("open");
+                let actual = observe(&meta, entry, session.volume, true).unwrap();
+                checkpoint("observe");
+                let listing = for_listing(&meta).unwrap();
+                checkpoint("listing");
+                let mut cursor = Frame::new(listing, actual, 0, None);
+                assert!(cursor.refill().unwrap());
+                checkpoint("refill");
+                if name == "meta-first" {
+                    drop(meta);
+                    checkpoint("close_meta");
+                    drop(cursor);
+                } else {
+                    drop(cursor);
+                    checkpoint("close_listing");
+                    drop(meta);
+                }
+                checkpoint("last_close");
+                let after = lookup(parent, name, true).unwrap();
+                assert_eq!(after.id, entry.id);
+                println!(
+                    "LAB_STAGE {name} pass={pass} mismatch={} updated={} first={}",
+                    actual.change != entry.change,
+                    after.change != entry.change,
+                    first.unwrap_or("none")
+                );
+            }
+        }
+        let watch = Watch::start(parent).unwrap();
+        let mut writer = OpenOptions::new()
+            .append(true)
+            .open(root_path.join("meta-first").join("payload.bin"))
+            .unwrap();
+        writer.write_all(&[1; 4096]).unwrap();
+        drop(writer);
+        assert_eq!(watch.wait(2000), Err(super::super::watch::CHANGED));
+    }
+
+    #[test]
     fn native_repeated_names_keep_each_levels_totals_and_bars() {
         use folder_meter::lab::LAST_LEVEL;
 
