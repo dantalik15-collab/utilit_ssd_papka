@@ -185,7 +185,8 @@ pub fn launch(stall: bool) -> Renderer {
             None,
             None,
             true,
-            EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
+            // No console host in this one-process job. All stdio uses pipes.
+            EXTENDED_STARTUPINFO_PRESENT | DETACHED_PROCESS | CREATE_UNICODE_ENVIRONMENT,
             Some(env.as_ptr().cast()),
             PCWSTR::null(),
             &startup.StartupInfo,
