@@ -246,21 +246,54 @@ fn bounds(item: &IUIAutomationElement, pid: u32) -> Check<Bounds> {
         })
     }
 }
-// A query owns just the filter and property list, never a UI element,
-// rectangle or identity. FindAllBuildCache still produces fresh values.
+// The Shell sample fixes both budgets before we read any cell. UIA can
+// interleave roles, so never infer a role from the position in the result.
+fn split_items<T>(
+    columns: usize,
+    count: i32,
+    mut get: impl FnMut(i32) -> Check<(UIA_CONTROLTYPE_ID, T)>,
+) -> Check<(Vec<T>, Vec<T>)> {
+    if !(2..=32).contains(&columns) || count != (columns + NAMES.len()) as i32 {
+        return Err("element budget");
+    }
+    let mut headers = Vec::with_capacity(columns);
+    let mut rows = Vec::with_capacity(NAMES.len());
+    for i in 0..count {
+        let (kind, item) = get(i)?;
+        if kind == UIA_HeaderItemControlTypeId && headers.len() < columns {
+            headers.push(item);
+        } else if kind == UIA_ListItemControlTypeId && rows.len() < NAMES.len() {
+            rows.push(item);
+        } else {
+            return Err("unexpected view membership");
+        }
+    }
+    Ok((headers, rows))
+}
+
+// Reuse the query definition only. Each snapshot gets a fresh result.
 struct Query {
     filter: IUIAutomationCondition,
     cache: IUIAutomationCacheRequest,
+    searches: u32,
+    search_time: Duration,
 }
 impl Query {
-    fn new(api: &IUIAutomation2, kind: UIA_CONTROLTYPE_ID, children: bool) -> Check<Self> {
+    fn new(api: &IUIAutomation2) -> Check<Self> {
         // SAFETY: configured on the same MTA worker that executes the query.
         unsafe {
+            let condition = |kind: UIA_CONTROLTYPE_ID| {
+                api.CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(kind.0))
+                    .map_err(|_| "filter")
+            };
+            let headers = condition(UIA_HeaderItemControlTypeId)?;
+            let rows = condition(UIA_ListItemControlTypeId)?;
             let filter = api
-                .CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(kind.0))
-                .map_err(|_| "filter")?;
+                .CreateOrCondition(&headers, &rows)
+                .map_err(|_| "combined filter")?;
             let cache = api.CreateCacheRequest().map_err(|_| "UIA cache")?;
             for property in [
+                UIA_ControlTypePropertyId,
                 UIA_RuntimeIdPropertyId,
                 UIA_NamePropertyId,
                 UIA_ProcessIdPropertyId,
@@ -273,35 +306,43 @@ impl Query {
             cache
                 .SetAutomationElementMode(AutomationElementMode_None)
                 .map_err(|_| "cache-only mode")?;
-            if children {
-                cache
-                    .SetTreeScope(TreeScope(TreeScope_Element.0 | TreeScope_Children.0))
-                    .map_err(|_| "cache scope")?;
-            }
-            Ok(Self { filter, cache })
+            cache
+                .SetTreeScope(TreeScope(TreeScope_Element.0 | TreeScope_Children.0))
+                .map_err(|_| "cache scope")?;
+            Ok(Self {
+                filter,
+                cache,
+                searches: 0,
+                search_time: Duration::ZERO,
+            })
         }
     }
-    fn collect(&self, root: &IUIAutomationElement) -> Check<Vec<IUIAutomationElement>> {
+    fn collect(
+        &mut self,
+        root: &IUIAutomationElement,
+        columns: usize,
+    ) -> Check<(Vec<IUIAutomationElement>, Vec<IUIAutomationElement>)> {
         // SAFETY: the source and result remain local to the MTA.
         unsafe {
+            self.searches += 1;
+            let start = Instant::now();
             let items = root
                 .FindAllBuildCache(TreeScope_Descendants, &self.filter, &self.cache)
                 .map_err(|_| "UIA query")?;
+            self.search_time += start.elapsed();
             let n = items.Length().map_err(|_| "count")?;
-            if !(1..=32).contains(&n) {
-                return Err("element budget");
-            }
-            (0..n)
-                .map(|i| items.GetElement(i).map_err(|_| "cached element"))
-                .collect()
+            split_items(columns, n, |i| {
+                let item = items.GetElement(i).map_err(|_| "cached element")?;
+                let kind = item.CachedControlType().map_err(|_| "cached role")?;
+                Ok((kind, item))
+            })
         }
     }
 }
 
 pub struct Reader {
     level: LabLevel,
-    headers: Query,
-    rows: Query,
+    query: Query,
     api: IUIAutomation2,
     shell: shell::Worker,
     device: Option<volume::Volume>,
@@ -335,8 +376,7 @@ impl Reader {
         }
 
         Ok(Self {
-            headers: Query::new(&api, UIA_HeaderItemControlTypeId, false)?,
-            rows: Query::new(&api, UIA_ListItemControlTypeId, true)?,
+            query: Query::new(&api)?,
             api,
             level,
             shell: shell::Worker::new(level)?,
@@ -345,24 +385,25 @@ impl Reader {
             _guard,
         })
     }
-    fn snapshot(&self, view: isize, pid: u32) -> Check<Layout> {
+    fn snapshot(&mut self, shell: &binding::Shell, pid: u32) -> Check<Layout> {
         // SAFETY: scoped to the visible Shell view; no desktop search, live
         // element references, input actions or calls to file handlers.
         unsafe {
             let root = self
                 .api
-                .ElementFromHandle(HWND(view as *mut _))
+                .ElementFromHandle(HWND(shell.view as *mut _))
                 .map_err(|_| "UIA view")?;
-            let mut headers = Vec::new();
-            for item in self.headers.collect(&root)? {
+            let (header_items, row_items) = self.query.collect(&root, shell.columns)?;
+            let mut headers = Vec::with_capacity(header_items.len());
+            for item in header_items {
                 headers.push(Header {
                     id: runtime_id(&item)?,
                     rect: bounds(&item, pid)?,
                     size_label: matches!(name(&item)?.as_str(), "Size" | "Размер"),
                 });
             }
-            let mut rows = Vec::new();
-            for row in self.rows.collect(&root)? {
+            let mut rows = Vec::with_capacity(row_items.len());
+            for row in row_items {
                 let mut sizes = Vec::with_capacity(1);
                 let children = row.GetCachedChildren().map_err(|_| "no cell data")?;
                 let n = children.Length().map_err(|_| "child count")?;
@@ -404,8 +445,9 @@ impl Reader {
             }
             None => volume::device()?,
         };
+        let level = self.level;
         let check = || -> Check<()> {
-            if started.elapsed() >= binding::MAX_AGE || foreground(self.level)?.0 != initial {
+            if started.elapsed() >= binding::MAX_AGE || foreground(level)?.0 != initial {
                 return Err("foreground changed or geometry expired");
             }
             volume::verify(target)
@@ -415,10 +457,10 @@ impl Reader {
             .shell
             .sample(initial.window.0 as isize, initial.pid, overlay)?;
         check()?;
-        let a = self.snapshot(first.view, initial.pid)?;
+        let a = self.snapshot(&first, initial.pid)?;
         binding::bind(&first, &a)?;
         check()?;
-        let b = self.snapshot(first.view, initial.pid)?;
+        let b = self.snapshot(&first, initial.pid)?;
         check()?;
         let last = self
             .shell
@@ -455,7 +497,13 @@ impl Reader {
         })
     }
 }
-pub fn measure(level: LabLevel) -> Check<([Bounds; 3], Duration)> {
+pub struct Measurement {
+    pub cells: [Bounds; 3],
+    pub elapsed: Duration,
+    pub searches: u32,
+    pub search_time: Duration,
+}
+pub fn measure(level: LabLevel) -> Check<Measurement> {
     // Exercise a renewal without creating a popup. Reject different geometry
     // or a new process even when both individual captures look consistent.
     let clock = Instant::now();
@@ -473,11 +521,79 @@ pub fn measure(level: LabLevel) -> Check<([Bounds; 3], Duration)> {
     }
     let elapsed = clock.elapsed();
     folder_meter::overlay::renew(&first, &next, Duration::ZERO, second_start, elapsed)?;
-    Ok((next.cells, elapsed))
+    Ok(Measurement {
+        cells: next.cells,
+        elapsed,
+        searches: reader.query.searches,
+        search_time: reader.query.search_time,
+    })
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn native_combined_query_is_cache_only_and_one_level_deep() {
+        use windows::core::Interface;
+        // SAFETY: this test owns its MTA initialization and uses no desktop element.
+        unsafe {
+            CoInitializeEx(None, COINIT_MULTITHREADED).ok().unwrap();
+            let _guard = Apartment;
+            let api: IUIAutomation2 =
+                CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER).unwrap();
+            let query = Query::new(&api).unwrap();
+            let condition = query.filter.cast::<IUIAutomationOrCondition>().unwrap();
+            assert_eq!(condition.ChildCount().unwrap(), 2);
+            assert_eq!(
+                query.cache.AutomationElementMode().unwrap(),
+                AutomationElementMode_None
+            );
+            assert_eq!(
+                query.cache.TreeScope().unwrap().0,
+                TreeScope_Element.0 | TreeScope_Children.0
+            );
+            assert_eq!(query.searches, 0);
+        }
+    }
+    #[test]
+    fn mixed_items_preserve_each_role_in_provider_order() {
+        let h = UIA_HeaderItemControlTypeId;
+        let r = UIA_ListItemControlTypeId;
+        let kinds = [r, h, r, r, h];
+        let split = split_items(2, 5, |i| Ok((kinds[i as usize], i))).unwrap();
+        assert_eq!(split, (vec![1, 4], vec![0, 2, 3]));
+        let (headers, rows) = split_items(32, 35, |i| Ok((if i < 32 { h } else { r }, i))).unwrap();
+        assert_eq!(headers.len(), 32);
+        assert_eq!(rows, [32, 33, 34]);
+    }
+    #[test]
+    fn mixed_items_reject_drift_before_cell_reads() {
+        for (columns, count) in [
+            (0, 3),
+            (1, 4),
+            (2, -1),
+            (2, 4),
+            (2, 6),
+            (33, 36),
+            (usize::MAX, 0),
+        ] {
+            assert!(
+                split_items::<()>(columns, count, |_| panic!("unexpected element read")).is_err()
+            );
+        }
+        let h = UIA_HeaderItemControlTypeId;
+        let r = UIA_ListItemControlTypeId;
+        for kinds in [
+            [h, h, h, r, r],
+            [r, r, r, r, h],
+            [h, h, r, r, UIA_ButtonControlTypeId],
+        ] {
+            assert!(split_items(2, 5, |i| Ok((kinds[i as usize], i))).is_err());
+        }
+        assert_eq!(
+            split_items::<()>(2, 5, |_| Err("cached role")),
+            Err("cached role")
+        );
+    }
     #[test]
     fn native_lifetime_check_rejects_recycled_pid() {
         // SAFETY: pseudo-handle for this test process.

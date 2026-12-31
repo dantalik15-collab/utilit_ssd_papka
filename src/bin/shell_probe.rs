@@ -59,13 +59,15 @@ fn main() -> std::process::ExitCode {
         };
     }
     match common::bounded(move || explorer::measure(level)) {
-        Ok((cells, elapsed)) => {
+        Ok(result) => {
             println!(
-                "LAB_BINDING captures=2 runtime_ids=verified elapsed_us={} depth={}",
-                elapsed.as_micros(),
-                level.depth()
+                "LAB_BINDING captures=2 runtime_ids=verified elapsed_us={} depth={} uia_searches={} uia_search_us={}",
+                result.elapsed.as_micros(),
+                level.depth(),
+                result.searches,
+                result.search_time.as_micros()
             );
-            for (name, cell) in explorer::NAMES.iter().zip(cells) {
+            for (name, cell) in explorer::NAMES.iter().zip(result.cells) {
                 println!(
                     "{name}: x={}..{}, y={}..{}",
                     cell.left, cell.right, cell.top, cell.bottom
