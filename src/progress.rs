@@ -111,9 +111,15 @@ impl Job {
         std::thread::Builder::new()
             .spawn(move || {
                 let notify = |message| {
-                    if !stop.load(Ordering::Acquire) && send.try_send(message).is_ok() {
-                        wake();
+                    if stop.load(Ordering::Acquire) {
+                        return;
                     }
+                    // Losing even one reset or result invalidates the batch.
+                    // Signal independently of queue capacity and wake the UI.
+                    if send.try_send(message).is_err() {
+                        stop.store(true, Ordering::Release);
+                    }
+                    wake();
                 };
                 let mut pace = Pace::default();
                 let result = scan(
@@ -139,12 +145,24 @@ impl Job {
     pub fn remaining(&self) -> Duration {
         TIMEOUT.saturating_sub(self.started.elapsed())
     }
-    /// Only Idle and Waiting allow another poll. Discard terminal jobs.
+    /// Terminal results and errors close this job even if a caller retains it.
     pub fn poll(&mut self) -> Check<Update> {
+        if self.cancelled.load(Ordering::Acquire) {
+            return Err("report closed");
+        }
+        let result = self.drain();
+        if self.cancelled.load(Ordering::Acquire) {
+            return Err("report channel lost");
+        }
+        if !matches!(result, Ok(Update::Idle | Update::Waiting(_))) {
+            self.cancelled.store(true, Ordering::Release);
+        }
+        result
+    }
+    fn drain(&mut self) -> Check<Update> {
         let mut changed = false;
         loop {
             if self.remaining().is_zero() {
-                self.cancelled.store(true, Ordering::Release);
                 return Err("report timeout");
             }
             match self.incoming.try_recv() {
@@ -382,5 +400,54 @@ mod tests {
                 assert!(matches!(job.poll(), Ok(Update::Summary(_))));
             }
         }
+    }
+
+    #[test]
+    fn terminal_result_or_error_cannot_be_followed_by_another_snapshot() {
+        for failed in [false, true] {
+            let (send, mut job) = fixture();
+            if failed {
+                send.send(Event::Change(Some((3, complete(0))))).unwrap();
+            }
+            for i in 0..3 {
+                send.send(Event::Change(Some((i, complete(0))))).unwrap();
+            }
+            for _ in 0..2 {
+                send.send(Event::Done(Builder::lab().finish_report([complete(0); 3])))
+                    .unwrap();
+            }
+            let first = job.poll();
+            if failed {
+                assert!(matches!(first, Err("invalid progress slot")));
+            } else {
+                assert!(matches!(first, Ok(Update::Ready(_))));
+            }
+            assert!(job.cancelled.load(Ordering::Acquire));
+            assert!(matches!(job.poll(), Err("report closed")));
+        }
+    }
+
+    #[test]
+    fn overflow_cancels_the_producer_without_waiting_for_a_free_slot() {
+        let (wake, ready) = mpsc::channel();
+        let mut job = Job::start(
+            |_, emit, stop, _| {
+                for _ in 0..=CAPACITY {
+                    emit(Some((0, complete(0))));
+                }
+                assert!(stop.load(Ordering::Acquire));
+                Err("overflow")
+            },
+            Schedule::default(),
+            move || {
+                let _ = wake.send(());
+            },
+        )
+        .unwrap();
+        for _ in 0..=CAPACITY {
+            ready.recv_timeout(Duration::from_secs(3)).unwrap();
+        }
+        assert!(job.cancelled.load(Ordering::Acquire));
+        assert!(matches!(job.poll(), Err("report closed")));
     }
 }

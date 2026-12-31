@@ -2,6 +2,8 @@
 use crate::binding::{Check, NAMES};
 use crate::snapshot::Snapshot;
 
+pub mod delivery;
+
 pub const LAST_LEVEL: u8 = 20;
 const ROOT: &str = "FolderMeterLab";
 const NEXT: &str = NAMES[1];
@@ -162,6 +164,7 @@ impl Selection {
 /// paint rather than storing a loose array of numbers next to coordinates.
 pub enum IndicatorSource<'a> {
     Example(LabLevel),
+    Delivered(&'a delivery::Prepared),
     Snapshot(LabLevel, &'a Snapshot),
     Roots(&'a [crate::scan::Reading; 3]),
 }
@@ -176,6 +179,7 @@ impl IndicatorSource<'_> {
         use crate::Size;
         let bytes = match self {
             Self::Example(level) if level == target => level.examples(),
+            Self::Delivered(packet) => packet.for_level(target)?,
             Self::Snapshot(level, snapshot) if level == target => {
                 let (_, ids) = level.resolve(snapshot)?;
                 ids.map(|id| snapshot.folders()[id].total())
