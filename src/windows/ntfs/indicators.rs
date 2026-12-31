@@ -443,7 +443,7 @@ fn native_private_pipe_delivers_only_a_complete_nested_snapshot() {
 
     let start = || {
         let child = helper::launch(false);
-        let packet = helper::receive::<REQUEST>(child.requests.try_clone().unwrap());
+        let packet = child.packet::<REQUEST>();
         let request = Request::decode(&packet).unwrap();
         let expected = Inbox::new(u64::from(child.id))
             .unwrap()

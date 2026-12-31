@@ -3,8 +3,12 @@
 //! without the required attributes.
 use crate::common::Owned;
 use std::{
-    io::{self, PipeReader, PipeWriter, Read, Write},
-    os::windows::{ffi::OsStrExt, io::AsRawHandle},
+    fs::File,
+    io::{self, Read, Write},
+    os::windows::{
+        ffi::OsStrExt,
+        io::{AsRawHandle, FromRawHandle},
+    },
     process::{Command, Stdio},
     sync::mpsc,
     time::{Duration, Instant},
@@ -13,7 +17,8 @@ use windows::{
     Win32::{
         Foundation::*,
         System::{
-            JobObjects::*, SystemServices::PROCESS_MITIGATION_CHILD_PROCESS_POLICY, Threading::*,
+            JobObjects::*, Pipes::CreatePipe,
+            SystemServices::PROCESS_MITIGATION_CHILD_PROCESS_POLICY, Threading::*,
             WindowsProgramming::PROCESS_CREATION_CHILD_PROCESS_RESTRICTED,
         },
     },
@@ -64,12 +69,26 @@ impl Drop for Attributes {
 
 pub struct Renderer {
     pub id: u32,
-    pub input: PipeWriter,
-    pub output: PipeReader,
-    pub requests: PipeReader,
+    input: File,
+    output: File,
+    requests: File,
     // Close the sole job handle before releasing the process on unwind.
     _job: Owned,
     process: Owned,
+}
+
+// Child stdio must support synchronous ReadFile/WriteFile with no OVERLAPPED.
+fn stdio_pipe() -> (File, File) {
+    let (mut read, mut write) = (HANDLE::default(), HANDLE::default());
+    // SAFETY: CreatePipe returns two distinct non-inheritable synchronous
+    // endpoints. Transfer each exactly once to a File for RAII.
+    unsafe {
+        CreatePipe(&mut read, &mut write, None, 4096).expect("create stdio pipe");
+        (
+            File::from_raw_handle(read.0),
+            File::from_raw_handle(write.0),
+        )
+    }
 }
 
 pub fn launch(stall: bool) -> Renderer {
@@ -79,10 +98,9 @@ pub fn launch(stall: bool) -> Renderer {
     let mut path: Vec<u16> = image.as_os_str().encode_wide().collect();
     assert!(!path.contains(&34) && !path.contains(&0));
     path.push(0);
-    // The executable comes solely from lpApplicationName. Use a fixed argv[0].
-    let mut args: Vec<u16> = format!("fixture.exe --exact {CASE} --nocapture --test-threads=1\0")
-        .encode_utf16()
-        .collect();
+    let mut args = vec![34];
+    args.extend_from_slice(&path[..path.len() - 1]);
+    args.extend(format!("\" --exact {CASE} --nocapture --test-threads=1\0").encode_utf16());
     let mode = if stall { "stall" } else { "paint" };
     let mut env: Vec<u16> = format!("{WORKER}={mode}\0SystemRoot=")
         .encode_utf16()
@@ -90,9 +108,9 @@ pub fn launch(stall: bool) -> Renderer {
     env.extend(std::env::var_os("SystemRoot").unwrap().encode_wide());
     env.extend([0, 0]);
 
-    let (stdin, input) = io::pipe().unwrap();
-    let (output, stdout) = io::pipe().unwrap();
-    let (requests, stderr) = io::pipe().unwrap();
+    let (stdin, input) = stdio_pipe();
+    let (output, stdout) = stdio_pipe();
+    let (requests, stderr) = stdio_pipe();
     let pipes = [
         HANDLE(stdin.as_raw_handle()),
         HANDLE(stdout.as_raw_handle()),
@@ -207,7 +225,7 @@ pub fn check_policy() {
     }
 }
 
-pub fn receive<const N: usize>(mut pipe: impl Read + Send + 'static) -> [u8; N] {
+fn receive<const N: usize>(mut pipe: impl Read + Send + 'static) -> io::Result<[u8; N]> {
     let (tx, rx) = mpsc::sync_channel(1);
     std::thread::spawn(move || {
         let mut packet = [0; N];
@@ -221,7 +239,24 @@ pub fn receive<const N: usize>(mut pipe: impl Read + Send + 'static) -> [u8; N] 
     });
     rx.recv_timeout(Duration::from_secs(10))
         .expect("handshake timeout")
-        .expect("missing handshake")
+}
+
+impl Renderer {
+    pub fn packet<const N: usize>(&self) -> [u8; N] {
+        receive(self.requests.try_clone().unwrap()).unwrap_or_else(|e| {
+            let mut code = 0;
+            // SAFETY: both handles are held for the duration of this query.
+            unsafe {
+                let state = WaitForSingleObject(self.process.0, STOP_MS);
+                GetExitCodeProcess(self.process.0, &mut code).unwrap();
+                let mut log = String::new();
+                if state == WAIT_OBJECT_0 {
+                    let _ = (&self.output).take(4096).read_to_string(&mut log);
+                }
+                panic!("renderer handshake: {e}, exit=0x{code:08X}, stdout={log}");
+            }
+        })
+    }
 }
 
 pub fn finish(child: Renderer, message: &[u8]) -> String {
@@ -241,7 +276,9 @@ pub fn finish(child: Renderer, message: &[u8]) -> String {
         GetExitCodeProcess(process.0, &mut code).unwrap();
     }
     let mut log = String::new();
-    output.read_to_string(&mut log).unwrap();
+    if let Err(e) = output.read_to_string(&mut log) {
+        assert_eq!(e.kind(), io::ErrorKind::BrokenPipe);
+    }
     assert_eq!(code, 0, "{log}");
     log
 }
@@ -251,7 +288,7 @@ pub fn finish(child: Renderer, message: &[u8]) -> String {
 pub fn leave_stalled_renderer() -> ! {
     // An unrelated inheritable pipe must be excluded by HANDLE_LIST.
     // EOF while the child is still alive proves it held no writer.
-    let (mut probe, extra) = io::pipe().unwrap();
+    let (mut probe, extra) = stdio_pipe();
     // SAFETY: this test owns both endpoints throughout process creation.
     unsafe {
         SetHandleInformation(
@@ -263,16 +300,19 @@ pub fn leave_stalled_renderer() -> ! {
     }
     let child = launch(true);
     drop(extra);
-    assert_eq!(receive::<1>(child.requests), [1]);
+    assert_eq!(child.packet::<1>(), [1]);
     let (tx, rx) = mpsc::sync_channel(1);
     std::thread::spawn(move || {
-        let _ = tx.send(probe.read(&mut [0]));
+        let eof = match probe.read(&mut [0]) {
+            Ok(0) => true,
+            Err(e) => e.kind() == io::ErrorKind::BrokenPipe,
+            _ => false,
+        };
+        let _ = tx.send(eof);
     });
-    assert_eq!(
+    assert!(
         rx.recv_timeout(Duration::from_secs(3))
             .expect("unexpected inherited writer")
-            .unwrap(),
-        0
     );
     let mut ready = *b"JOB1....";
     ready[4..].copy_from_slice(&child.id.to_le_bytes());
@@ -292,7 +332,7 @@ pub fn supervise() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let ready = receive::<8>(owner.stderr.take().unwrap());
+    let ready = receive::<8>(owner.stderr.take().unwrap()).expect("owner handshake");
     assert_eq!(&ready[..4], b"JOB1", "controller failed, {ready:?}");
     let pid = u32::from_le_bytes(ready[4..].try_into().unwrap());
     // SAFETY: the owner still holds the original handle and is waiting for
