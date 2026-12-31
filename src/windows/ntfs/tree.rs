@@ -340,6 +340,8 @@ impl<'a> Session<'a> {
         started: Instant,
         pinned: Option<&Identity>,
     ) -> Check<Self> {
+        #[cfg(test)]
+        flat::mark("session");
         let checkpoint = || check_budget(stop, started);
         checkpoint()?;
         if let Some(expected) = target {
@@ -381,6 +383,8 @@ impl<'a> Session<'a> {
             cache: Some(Cache::default()),
         };
         s.boundary()?;
+        #[cfg(test)]
+        flat::mark("roots");
         Ok(s)
     }
     fn check(&self) -> Check<()> {
@@ -446,6 +450,10 @@ impl<'a> Session<'a> {
                         branch.revalidate(self)?;
                     }
                 } else {
+                    #[cfg(test)]
+                    if i == 1 {
+                        flat::mark("wide_batch");
+                    }
                     if let Some(expected) = self.target {
                         volume::verify(expected)?;
                     }
@@ -458,11 +466,19 @@ impl<'a> Session<'a> {
                             other => other?,
                         },
                     );
+                    #[cfg(test)]
+                    if i < 2 {
+                        flat::mark(if i == 0 { "wide_open" } else { "small_open" });
+                    }
                 }
                 let step = branches[i]
                     .as_mut()
                     .ok_or("branch")?
                     .advance(self, outline.as_deref_mut())?;
+                #[cfg(test)]
+                if visited == 0 {
+                    flat::mark("wide_first");
+                }
                 if matches!(step, Step::End | Step::Limit) {
                     branches[i] = None;
                     self.boundary()?;
@@ -1303,6 +1319,74 @@ mod tests {
         assert_eq!(folders[grandchild].name(), "Тесты");
         assert_eq!(folders[grandchild].direct(), nested);
         assert_eq!(folders[grandchild].parent(), Some((child, 0)));
+    }
+
+    #[test]
+    fn native_repeated_names_keep_each_levels_totals_and_bars() {
+        use folder_meter::lab::LAST_LEVEL;
+
+        let mut f = Fixture::create("levels");
+        let mut branches = NAMES.map(|name| f.root.join(LAB).join(name));
+        let mut allocated = Vec::new();
+        for depth in 0..=LAST_LEVEL {
+            if depth > 0 {
+                branches = NAMES.map(|name| f.dir(&branches[1], name));
+            }
+            // Same leaf name at every level, with distinct lengths. Read back
+            // allocation independently so cluster size is not assumed.
+            let size = f.write(
+                branches[2].join("sample.bin"),
+                (usize::from(depth) + 1) * 4096,
+            );
+            assert!(size > 0);
+            allocated.push(size);
+        }
+        let snapshot = {
+            let root = f.handle();
+            let mut builder = Builder::lab();
+            let (_session, rows) = cold(&root, None, Some(&mut builder), |_| {}).unwrap();
+            builder.finish(rows).unwrap()
+        };
+        let temp = f.root.clone();
+        drop(f);
+        assert!(!temp.try_exists().unwrap());
+
+        let folders = snapshot.folders();
+        assert_eq!(folders.len(), 1 + 3 * allocated.len());
+        let mut parent = 0;
+        for (depth, &own) in allocated.iter().enumerate() {
+            let below: u128 = allocated[depth + 1..].iter().sum();
+            let total = own + below;
+            let node = &folders[parent];
+            assert_eq!(node.depth() as usize, depth);
+            assert_eq!(node.total(), total);
+            assert_eq!(node.children().len(), 3);
+            let mut next = None;
+            for (slot, &name) in NAMES.iter().enumerate() {
+                let (row, &id) = node
+                    .children()
+                    .iter()
+                    .enumerate()
+                    .find(|&(_, &id)| folders[id].name() == name)
+                    .unwrap();
+                let expected = [0, below, own][slot];
+                assert_eq!(folders[id].parent(), Some((parent, row)));
+                assert_eq!(folders[id].total(), expected);
+                let bar = snapshot.child_bar(parent, row, 112).unwrap();
+                assert!(!bar.approximate);
+                assert_eq!(u128::from(bar.pixels), (112 * expected + total / 2) / total);
+                if slot == 1 {
+                    next = Some(id);
+                }
+            }
+            parent = next.unwrap();
+        }
+        assert!(folders[parent].children().is_empty());
+        println!(
+            "LAB_LEVELS views={} bars={} cleanup=ok",
+            allocated.len(),
+            folders.len() - 1
+        );
     }
 
     #[test]

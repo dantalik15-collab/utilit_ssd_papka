@@ -101,7 +101,7 @@ impl Samples {
 }
 
 pub(super) struct Meter {
-    start: Instant,
+    pub(super) start: Instant,
     cpu: u64,
     before: Usage,
     samples: Arc<Mutex<Samples>>,

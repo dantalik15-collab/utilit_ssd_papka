@@ -6,6 +6,22 @@ use windows::Win32::System::Threading::THREAD_MODE_BACKGROUND_END;
 
 const COUNT: u32 = 100_000;
 
+// Only the isolated flat test opts in. Record instants on its scanner
+// thread and defer all formatting and printing until after the scan.
+thread_local! {
+    static TRACE: std::cell::RefCell<Option<Vec<(&'static str, Instant)>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+pub(super) fn mark(stage: &'static str) -> Option<Instant> {
+    TRACE.with_borrow_mut(|trace| {
+        let events = trace.as_mut()?;
+        let now = Instant::now();
+        events.push((stage, now));
+        Some(now)
+    })
+}
+
 struct Files {
     dir: PathBuf,
     created: u32,
@@ -47,6 +63,7 @@ pub(super) fn run(hosted: bool) {
     // SAFETY: change the isolated test thread only for the two scans.
     unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN).unwrap() };
     for pass in ["flat_first", "flat_changed"] {
+        TRACE.set(Some(Vec::with_capacity(24)));
         let meter = resources::Meter::start();
         let mut outline = Builder::lab();
         let mut small_us = None;
@@ -54,10 +71,12 @@ pub(super) fn run(hosted: bool) {
         let (mut session, rows) = cold(&root, target, Some(&mut outline), |event| match event {
             Some((1, row)) => {
                 assert_eq!(row.size, Size::Complete(small));
-                small_us = Some(meter.elapsed().as_micros());
+                let ready = mark("small_result").unwrap();
+                small_us = Some(ready.duration_since(meter.start).as_micros());
             }
             Some((0, _)) => assert!(small_us.is_some()),
             None => {
+                mark("reset");
                 small_us = None;
                 resets += 1;
             }
@@ -81,6 +100,31 @@ pub(super) fn run(hosted: bool) {
             (rows, true)
         );
         let cache_us = start.elapsed().as_micros();
+        let events = TRACE.take().unwrap();
+        let last = events.rsplit(|e| e.0 == "reset").next().unwrap();
+        assert_eq!(
+            last.iter().map(|e| e.0).collect::<Vec<_>>(),
+            [
+                "session",
+                "roots",
+                "wide_open",
+                "wide_first",
+                "wide_batch",
+                "small_open",
+                "small_result"
+            ]
+        );
+        let mut previous = meter.start;
+        let mut attempt = 1;
+        for (stage, end) in events {
+            let us = end.duration_since(previous).as_micros();
+            println!("LAB_PHASE {pass} attempt={attempt} stage={stage} elapsed_us={us}");
+            previous = end;
+            if stage == "reset" {
+                attempt += 1;
+            }
+        }
+        assert_eq!(previous.duration_since(meter.start).as_micros(), small_us);
         let snapshot = outline.finish(rows).unwrap();
         assert_eq!(snapshot.folders().len(), 4);
         for (folder, count) in snapshot.folders().iter().zip([COUNT + 1, COUNT, 1, 0]) {
