@@ -46,6 +46,7 @@ fn open(parent: Option<&Owned>, name: &str, directory: bool) -> Check<Owned> {
 
 #[cfg(test)]
 thread_local! {
+    static LISTING_OPENS: std::cell::Cell<u32> = const {std::cell::Cell::new(0)};
     static PINNED_OPENS: std::cell::Cell<[u32;2]> = const {std::cell::Cell::new([0;2])};
     static EXCLUDED_OPENS: std::cell::Cell<u32> = const {std::cell::Cell::new(0)};
     static ITEM_OPENS: std::cell::Cell<u32> = const {std::cell::Cell::new(0)};
@@ -93,6 +94,10 @@ fn native_open(request: Request<'_>) -> Check<Owned> {
     // item-
     {
         ITEM_OPENS.set(ITEM_OPENS.get() + 1);
+    }
+    #[cfg(test)]
+    if matches!(request, Request::Listing(_)) {
+        LISTING_OPENS.set(LISTING_OPENS.get() + 1);
     }
     let asynchronous = matches!(request, Request::Watch(_));
     let base = FILE_READ_ATTRIBUTES | SYNCHRONIZE;
@@ -410,7 +415,7 @@ mod tests {
             .unwrap();
         use std::os::windows::io::IntoRawHandle;
         let root = Owned(HANDLE(root.into_raw_handle()));
-        println!("LAB_SYNC fixture {:?}", cloud::probe(&root, None));
+        cloud::fixture(&root);
         let bytes = measure_lab(&root).expect("native test fixture was rejected");
         let entry = lookup(&root, LAB, true).unwrap();
         let meta = open(Some(&root), LAB, true).unwrap();

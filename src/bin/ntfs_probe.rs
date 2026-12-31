@@ -34,19 +34,24 @@ fn main() -> std::process::ExitCode {
             .skip(1)
             .eq([std::ffi::OsString::from(name)])
     };
-    if flag("--check-d") {
-        return match common::bounded(ntfs::cloud::diagnose) {
-            Ok(()) => {
+    let branches = flag("--check-branches-d");
+    if branches || flag("--check-d") {
+        use ntfs::cloud::Outcome;
+        match common::bounded(move || ntfs::cloud::diagnose(branches)) {
+            Ok(Outcome::NoRoot) => {
+                let count = if branches { 4 } else { 1 };
                 println!(
-                    "Получен ERROR_NOT_A_CLOUD_SYNC_ROOT для FolderMeterLab. Вложенные папки не проверялись."
+                    "ERROR_NOT_A_CLOUD_SYNC_ROOT. Проверено каталогов: {count}. Содержимое ветвей не проверялось. Это не разрешение на обход."
                 );
-                std::process::ExitCode::SUCCESS
+                return std::process::ExitCode::SUCCESS;
             }
-            Err(reason) => {
-                eprintln!("STOP: {reason}. Источник не подтверждён. Обход не запускался.");
-                std::process::ExitCode::FAILURE
-            }
-        };
+            Ok(Outcome::SyncRoot(name)) => eprintln!("STOP: {name}. Обнаружена синхронизация."),
+            Ok(Outcome::Unknown(name, hr)) => eprintln!(
+                "STOP: {name}. Статус синхронизации неизвестен. Cloud Files HRESULT 0x{hr:08X}"
+            ),
+            Err(reason) => eprintln!("STOP: {reason}. Источник не подтверждён."),
+        }
+        return std::process::ExitCode::FAILURE;
     }
     let report = report_level(std::env::args_os().skip(1));
     if report.is_some() || flag("--tree-d") {
@@ -69,7 +74,7 @@ fn main() -> std::process::ExitCode {
     }
     if !flag("--lab-d") {
         eprintln!(
-            "Lab only. Read README.md before using --check-d, --lab-d, --tree-d or --report-d [--depth 0..20]."
+            "Lab only. Read README.md before using --check-d, --check-branches-d, --lab-d, --tree-d or --report-d [--depth 0..20]."
         );
         return std::process::ExitCode::FAILURE;
     }
@@ -100,6 +105,7 @@ fn depth_is_only_a_report_option() {
     for invalid in [
         "--tree-d --depth 1",
         "--check-d --depth 1",
+        "--check-branches-d --depth 1",
         "--lab-d --depth 1",
         "--report-d --depth 21",
         "--report-d --depth 01",

@@ -122,7 +122,7 @@ fn validate_directory(h: &Owned, stamp: Entry, volume: u64) -> Check<()> {
 // Identify the three measurement roots before starting the watch. Opening
 // these directory objects can itself make delayed NTFS index updates visible.
 // No descendant is enumerated and no size is accepted during discovery.
-fn discover(
+pub(super) fn discover(
     parent: &Owned,
     slot: usize,
     vol: u64,
@@ -928,6 +928,101 @@ mod tests {
             fs::canonicalize(&path).unwrap(),
             fs::canonicalize(f.root.join("Outside")).unwrap()
         );
+    }
+
+    fn not_sync_root() -> windows::core::Result<()> {
+        Err(ERROR_NOT_A_CLOUD_SYNC_ROOT.to_hresult().into())
+    }
+
+    #[test]
+    fn native_cloud_diagnostic_stops_before_listing_or_next_query() {
+        use cloud::Outcome::*;
+        let mut f = Fixture::create("cloudchecks");
+        f.write(f.branch(0).join("item-private.bin"), 4096);
+        let root = f.handle();
+        let names = [LAB, NAMES[0], NAMES[1], NAMES[2]];
+        let hr = ERROR_INVALID_FUNCTION.to_hresult();
+        for (index, name) in names.into_iter().enumerate() {
+            for unknown in [false, true] {
+                let mut count = 0;
+                LISTING_OPENS.set(0);
+                PINNED_OPENS.set([0, 0]);
+                let result = cloud::probe(&root, None, true, |_| {
+                    count += 1;
+                    if count <= index {
+                        not_sync_root()
+                    } else if unknown {
+                        Err(hr.into())
+                    } else {
+                        Ok(())
+                    }
+                });
+                let expected = if unknown {
+                    Unknown(name, hr.0)
+                } else {
+                    SyncRoot(name)
+                };
+                assert_eq!(result, Ok(expected));
+                assert_eq!(count, index + 1);
+                assert_eq!(LISTING_OPENS.get(), u32::from(index > 0));
+                assert_eq!(PINNED_OPENS.get(), [1, u32::from(index > 0)]);
+            }
+        }
+        for branches in [false, true] {
+            LISTING_OPENS.set(0);
+            ITEM_OPENS.set(0);
+            let mut count = 0;
+            let result = cloud::probe(&root, None, branches, |_| {
+                count += 1;
+                not_sync_root()
+            });
+            assert_eq!(result, Ok(NoRoot));
+            assert_eq!(count, if branches { 4 } else { 1 });
+            assert_eq!(LISTING_OPENS.get(), u32::from(branches));
+            assert_eq!(ITEM_OPENS.get(), 0);
+        }
+        println!("LAB_CLOUD simulated_stops=8 child_listings=0 file_opens=0");
+    }
+
+    #[test]
+    fn native_cloud_diagnostic_rechecks_previous_branch() {
+        let f = Fixture::create("cloudrename");
+        let root = f.handle();
+        let original = f.branch(0);
+        let moved = f.root.join("moved");
+        let mut calls = 0;
+        let result = cloud::probe(&root, None, true, |_| {
+            calls += 1;
+            if calls == 4 {
+                fs::rename(&original, &moved).unwrap();
+                fs::create_dir(&original).unwrap();
+            }
+            not_sync_root()
+        });
+        assert_eq!(calls, 4);
+        fs::remove_dir(&original).unwrap();
+        fs::rename(&moved, &original).unwrap();
+        assert_eq!(result, Err("directory membership changed"));
+        println!("LAB_CLOUD replaced_previous=rejected");
+    }
+
+    #[test]
+    fn native_cloud_diagnostic_skips_junction_before_open() {
+        let mut f = Fixture::create("cloudjunction");
+        f.dir(&f.root.clone(), "Outside");
+        fs::remove_dir(f.branch(0)).unwrap();
+        junction(&mut f, true);
+        let root = f.handle();
+        let mut calls = 0;
+        PINNED_OPENS.set([0, 0]);
+        let result = cloud::probe(&root, None, true, |_| {
+            calls += 1;
+            not_sync_root()
+        });
+        assert_eq!(result, Err("excluded before open"));
+        assert_eq!(calls, 1);
+        assert_eq!(PINNED_OPENS.get(), [1, 0]);
+        println!("LAB_CLOUD junction_opens=0");
     }
 
     #[test]
