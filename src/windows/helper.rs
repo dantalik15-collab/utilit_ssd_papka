@@ -249,8 +249,31 @@ pub fn finish(child: Renderer, message: &[u8]) -> String {
 // Controller exits without dropping its job or closing the pipes explicitly.
 // The renderer is sleeping independently of the pipe, so EOF cannot stop it.
 pub fn leave_stalled_renderer() -> ! {
+    // An unrelated inheritable pipe must be excluded by HANDLE_LIST.
+    // EOF while the child is still alive proves it held no writer.
+    let (mut probe, extra) = io::pipe().unwrap();
+    // SAFETY: this test owns both endpoints throughout process creation.
+    unsafe {
+        SetHandleInformation(
+            HANDLE(extra.as_raw_handle()),
+            HANDLE_FLAG_INHERIT.0,
+            HANDLE_FLAG_INHERIT,
+        )
+        .unwrap();
+    }
     let child = launch(true);
+    drop(extra);
     assert_eq!(receive::<1>(child.requests), [1]);
+    let (tx, rx) = mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let _ = tx.send(probe.read(&mut [0]));
+    });
+    assert_eq!(
+        rx.recv_timeout(Duration::from_secs(3))
+            .expect("unexpected inherited writer")
+            .unwrap(),
+        0
+    );
     let mut ready = *b"JOB1....";
     ready[4..].copy_from_slice(&child.id.to_le_bytes());
     io::stderr().write_all(&ready).unwrap();
@@ -287,7 +310,7 @@ pub fn supervise() {
         let remaining = STOP_MS.saturating_sub(start.elapsed().as_millis() as u32);
         assert_eq!(WaitForSingleObject(observed.0, remaining), WAIT_OBJECT_0);
         println!(
-            "LAB_JOB owner_exit=73 helper_exit_us={} no_child=1 outside_owner=1",
+            "LAB_JOB owner_exit=73 helper_exit_us={} no_child=1 outside_owner=1 extra_pipe=excluded",
             start.elapsed().as_micros()
         );
     }

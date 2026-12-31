@@ -973,6 +973,11 @@ mod tests {
         pub(super) fn branch(&self, i: usize) -> PathBuf {
             self.root.join(LAB).join(NAMES[i])
         }
+        pub(super) fn close_and_check(self) {
+            let root = self.root.clone();
+            drop(self);
+            assert!(!root.try_exists().unwrap(), "fixture cleanup failed");
+        }
     }
     impl Drop for Fixture {
         fn drop(&mut self) {
