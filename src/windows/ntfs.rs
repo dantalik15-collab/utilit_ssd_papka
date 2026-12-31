@@ -46,6 +46,7 @@ fn open(parent: Option<&Owned>, name: &str, directory: bool) -> Check<Owned> {
 
 #[cfg(test)]
 thread_local! {
+    static METADATA_READS: std::cell::Cell<u64> = const {std::cell::Cell::new(0)};
     static LISTING_OPENS: std::cell::Cell<u32> = const {std::cell::Cell::new(0)};
     static PINNED_OPENS: std::cell::Cell<[u32;2]> = const {std::cell::Cell::new([0;2])};
     static EXCLUDED_OPENS: std::cell::Cell<u32> = const {std::cell::Cell::new(0)};
@@ -191,6 +192,8 @@ macro_rules! info {
     ($handle:expr,$class:ident,$ty:ty) => {{
         let mut data = <$ty>::default();
         let h = $handle.0;
+        #[cfg(test)]
+        METADATA_READS.set(METADATA_READS.get() + 1);
         // SAFETY: each call pairs its class with the corresponding structure.
         unsafe {
             GetFileInformationByHandleEx(h, $class, (&raw mut data).cast(), size_of::<$ty>() as u32)
@@ -295,8 +298,8 @@ fn verify(
     name: &str,
     dir: bool,
     volume: u64,
-    entry: Entry,
-) -> Check<()> {
+    mut entry: Entry,
+) -> Check<Entry> {
     let id = identify(h, dir)?;
     if id.VolumeSerialNumber != volume || id.FileId.Identifier != entry.id {
         return Err("object identity changed");
@@ -312,10 +315,11 @@ fn verify(
         if basic.FileAttributes != current.attrs {
             return Err("directory attributes changed");
         }
+        entry.change = basic.ChangeTime;
     } else if current != entry {
         return Err("file entry changed");
     }
-    Ok(())
+    Ok(entry)
 }
 
 fn lab_root() -> Check<(Volume, Owned)> {

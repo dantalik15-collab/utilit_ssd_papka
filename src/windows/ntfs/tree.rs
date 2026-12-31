@@ -119,6 +119,24 @@ fn validate_directory(h: &Owned, stamp: Entry, volume: u64) -> Check<()> {
     Ok(())
 }
 
+// The membership check already reads the live ID, attributes and change
+// time. Keep that stamp instead of reading all three classes twice.
+fn verified_stamp(
+    parent: &Owned,
+    meta: &Owned,
+    name: &str,
+    vol: u64,
+    entry: Entry,
+) -> Check<Entry> {
+    #[cfg(test)]
+    if flat::EXTRA_READS.get() {
+        let stamp = observe(meta, entry, vol, true)?;
+        verify(parent, meta, name, true, vol, stamp)?;
+        return Ok(stamp);
+    }
+    verify(parent, meta, name, true, vol, entry)
+}
+
 // Identify the three measurement roots before starting the watch. Opening
 // these directory objects can itself make delayed NTFS index updates visible.
 // No descendant is enumerated and no size is accepted during discovery.
@@ -146,48 +164,22 @@ pub(super) fn discover(
     })?;
     #[cfg(test)]
     detail("open_metadata");
-    let stamp = observe(&meta, entry, vol, true)?;
-    #[cfg(test)]
-    detail("observe");
-    verify(parent, &meta, name, true, vol, stamp)?;
+    let stamp = verified_stamp(parent, &meta, name, vol, entry)?;
     #[cfg(test)]
     detail("verify");
     Ok((stamp, meta))
 }
 
-// A live handle prevents ID reuse but cannot prove that the name still
-// resolves to it. Recheck the parent and live metadata after arming the
-// watch, including changes made in the gap before notification coverage.
-fn confirm_initial(
+// Reopen independently by name under observation. Closing the initial
+// handles before arming the watch lets NTFS publish delayed index changes.
+fn confirm_roots(
     parent: &Owned,
     vol: u64,
     anchors: &[Entry; 3],
-    held: [Option<Owned>; 3],
     checkpoint: impl Fn() -> Check<()>,
-) -> Check<[Option<Owned>; 3]> {
-    #[cfg(test)]
-    if flat::REOPEN.get() {
-        assert!(held.iter().all(Option::is_none));
-        return Ok(confirm_roots(parent, vol, anchors)?.map(Some));
-    }
-    for (slot, &entry) in anchors.iter().enumerate() {
-        checkpoint()?;
-        let meta = held[slot].as_ref().ok_or("missing initial handle")?;
-        #[cfg(test)]
-        let mut detail = flat::detail(slot);
-        verify(parent, meta, NAMES[slot], true, vol, entry)?;
-        validate_directory(meta, entry, vol)?;
-        #[cfg(test)]
-        detail("confirm_held");
-    }
-    checkpoint()?;
-    Ok(held)
-}
-
-// Reopen by name at the end of a scan, on a cache hit and before retry
-// discovery. None of those operations can rely on the initial handles.
-fn confirm_roots(parent: &Owned, vol: u64, anchors: &[Entry; 3]) -> Check<[Owned; 3]> {
+) -> Check<[Owned; 3]> {
     let confirm = |i: usize| {
+        checkpoint()?;
         let expected = anchors[i];
         let (actual, meta) = discover(parent, i, vol, Some(expected.id))?;
         if actual.id != expected.id
@@ -198,7 +190,9 @@ fn confirm_roots(parent: &Owned, vol: u64, anchors: &[Entry; 3]) -> Check<[Owned
         }
         Ok(meta)
     };
-    Ok([confirm(0)?, confirm(1)?, confirm(2)?])
+    let verified = [confirm(0)?, confirm(1)?, confirm(2)?];
+    checkpoint()?;
+    Ok(verified)
 }
 
 struct Branch {
@@ -389,7 +383,7 @@ struct Session<'a> {
     root_id: [u8; 16],
     lab: Entry,
     anchors: [Entry; 3],
-    // Initial attribute handles, confirmed under observation, consumed once.
+    // Attribute handles opened under observation, consumed once.
     // They never enter the size cache or the next scan attempt.
     confirmed: [Option<Owned>; 3],
     folder: Owned,
@@ -438,22 +432,19 @@ impl<'a> Session<'a> {
         }
         checkpoint()?;
         let meta = open(Some(root), LAB, true)?;
-        let lab = observe(&meta, lab, volume, true)?;
-        verify(root, &meta, LAB, true, volume, lab)?;
+        let lab = verified_stamp(root, &meta, LAB, volume, lab)?;
         let folder = for_listing(&meta)?;
         #[cfg(test)]
         flat::mark("lab");
-        let mut held = [const { None }; 3];
-        let mut anchor = |slot| {
+        let anchor = |slot| {
             checkpoint()?;
             let (entry, handle) =
                 discover(&folder, slot, volume, pinned.map(|p| p.branches[slot]))?;
             #[cfg(test)]
-            if flat::REOPEN.get() {
-                // alpha.23 control: close each handle before the next anchor.
-                return Ok(entry);
-            }
-            held[slot] = Some(handle);
+            let mut detail = flat::detail(slot);
+            drop(handle);
+            #[cfg(test)]
+            detail("close_before_watch");
             Ok(entry)
         };
         let anchors = [anchor(0)?, anchor(1)?, anchor(2)?];
@@ -463,10 +454,11 @@ impl<'a> Session<'a> {
         let watch = Watch::start(&meta)?;
         #[cfg(test)]
         flat::mark("watch");
-        let confirmed = confirm_initial(&folder, volume, &anchors, held, || {
+        let confirmed = confirm_roots(&folder, volume, &anchors, || {
             checkpoint()?;
             watch.check()
-        })?;
+        })?
+        .map(Some);
         #[cfg(test)]
         flat::mark("confirm");
         let s = Self {
@@ -500,8 +492,10 @@ impl<'a> Session<'a> {
             volume::verify(expected)?;
         }
         self.check()?;
-        verify(self.root, &self.folder, LAB, true, self.volume, self.lab)?;
-        validate_directory(&self.folder, self.lab, self.volume)?;
+        let current = verify(self.root, &self.folder, LAB, true, self.volume, self.lab)?;
+        if current.change != self.lab.change {
+            return Err("directory changed during measurement");
+        }
         self.check()
     }
     #[cfg(test)]
@@ -517,7 +511,7 @@ impl<'a> Session<'a> {
         if hit.is_some() {
             #[cfg(test)]
             flat::mark("cache_lookup");
-            confirm_roots(&self.folder, self.volume, &self.anchors)?;
+            confirm_roots(&self.folder, self.volume, &self.anchors, || self.check())?;
             #[cfg(test)]
             flat::mark("cache_roots");
             self.boundary()?;
@@ -533,7 +527,7 @@ impl<'a> Session<'a> {
         self.confirmed = Default::default();
         self.watch = Watch::for_discovery(&self.folder)?;
         self.boundary()?;
-        confirm_roots(&self.folder, self.volume, &self.anchors)?;
+        confirm_roots(&self.folder, self.volume, &self.anchors, || self.check())?;
         let mut remaining = 256;
         'roots: for (i, &entry) in self.anchors.iter().enumerate() {
             self.boundary()?;
@@ -665,7 +659,7 @@ impl<'a> Session<'a> {
         self.entered_directory = entered;
         let rows = rows?;
         self.check()?;
-        confirm_roots(&self.folder, self.volume, &self.anchors)?;
+        confirm_roots(&self.folder, self.volume, &self.anchors, || self.check())?;
         self.boundary()?;
         cache.save(start, rows);
         self.cache = Some(cache);
@@ -1604,7 +1598,7 @@ mod tests {
         let vol = identify(&parent, true).unwrap().VolumeSerialNumber;
         let batch = [0, 1, 2].map(|i| discover(&parent, i, vol, None).unwrap());
         let anchors = batch.each_ref().map(|(entry, _)| *entry);
-        let held = batch.map(|(_, meta)| Some(meta));
+        drop(batch);
         let moved = f.root.join("moved");
         fs::rename(f.branch(0), &moved).unwrap();
         fs::create_dir(f.branch(0)).unwrap();
@@ -1613,10 +1607,10 @@ mod tests {
         PINNED_OPENS.set([0, 0]);
         LISTING_OPENS.set(0);
         ITEM_OPENS.set(0);
-        let result = confirm_initial(&parent, vol, &anchors, held, || Ok(()));
+        let result = confirm_roots(&parent, vol, &anchors, || Ok(()));
         fs::remove_dir(f.branch(0)).unwrap();
         fs::rename(&moved, f.branch(0)).unwrap();
-        assert_eq!(result.err(), Some("directory membership changed"));
+        assert_eq!(result.err(), Some("measurement root changed"));
         assert_eq!(PINNED_OPENS.get(), [0, 0]);
         assert_eq!(LISTING_OPENS.get(), 0);
         assert_eq!(ITEM_OPENS.get(), 0);
@@ -1633,7 +1627,7 @@ mod tests {
         for stop_at in [1, 2, 3, 4, 0] {
             let batch = [0, 1, 2].map(|i| discover(&parent, i, vol, None).unwrap());
             let mut anchors = batch.each_ref().map(|(entry, _)| *entry);
-            let held = batch.map(|(_, meta)| Some(meta));
+            drop(batch);
             let steps = std::cell::Cell::new(0);
             let stop = AtomicBool::new(false);
             if stop_at == 0 {
@@ -1641,13 +1635,13 @@ mod tests {
                 anchors[2].change ^= 1;
             }
             LISTING_OPENS.set(0);
-            let result = confirm_initial(&parent, vol, &anchors, held, || {
+            let result = confirm_roots(&parent, vol, &anchors, || {
                 steps.set(steps.get() + 1);
                 stop.store(steps.get() == stop_at, Ordering::Release);
                 check_cancelled(&stop)
             });
             if stop_at == 0 {
-                assert_eq!(result.err(), Some("directory changed during measurement"));
+                assert_eq!(result.err(), Some("measurement root changed"));
             } else {
                 assert_eq!(result.err(), Some("scan cancelled"));
                 assert_eq!(steps.get(), stop_at);
@@ -1665,7 +1659,7 @@ mod tests {
         let stop = AtomicBool::new(false);
         PINNED_OPENS.set([0, 0]);
         let mut session = Session::start(&root, None, &stop).unwrap();
-        assert_eq!(PINNED_OPENS.get(), [1, 1]);
+        assert_eq!(PINNED_OPENS.get(), [1, 2]);
         assert!(session.confirmed.iter().all(Option::is_some));
         PINNED_OPENS.set([0, 0]);
         let (rows, hit) = session.read(|_, _| {}).unwrap();
