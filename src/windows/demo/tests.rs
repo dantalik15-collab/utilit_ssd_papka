@@ -107,11 +107,14 @@ fn native_report_worker_wakes_window_and_refresh_clears_all_old_state() {
         largest_first: true,
     });
     assert!(matches!(
-        begin_refresh(LabLevel::ROOT),
+        begin_refresh(LabLevel::ROOT).0,
         Schedule::Refresh([false, true, true])
     ));
     assert!(REPORT.with_borrow(Option::is_none));
-    assert!(matches!(begin_refresh(LabLevel::ROOT), Schedule::ThreeWay));
+    assert!(matches!(
+        begin_refresh(LabLevel::ROOT).0,
+        Schedule::ThreeWay
+    ));
     assert_eq!(PREVIEW.get(), Preview::default());
     let v = STATE.get();
     assert!(v.light && v.report && !v.largest_first);
@@ -524,8 +527,68 @@ fn nested_launch_never_reuses_root_priority() {
     let report = Report::new(Builder::lab().finish(complete([0, 0, 0])).unwrap()).unwrap();
     REPORT.with_borrow_mut(|r| *r = Some(Rc::new(report)));
     assert!(matches!(
-        begin_refresh(LabLevel::new(1).unwrap()),
+        begin_refresh(LabLevel::new(1).unwrap()).0,
         Schedule::ThreeWay
     ));
     assert!(REPORT.with_borrow(Option::is_none));
+}
+
+#[test]
+fn refresh_keeps_the_named_row_after_sort_and_node_order_change() {
+    fn make_report(order: [usize; 3], sizes: [u64; 3]) -> Report {
+        let mut b = Builder::lab();
+        for key in order {
+            let id = b
+                .enter(2, &NAMES[key].encode_utf16().collect::<Vec<_>>())
+                .unwrap();
+            b.add_file(id, sizes[key]).unwrap();
+        }
+        let bytes = sizes.map(u128::from).into_iter().sum();
+        Report::new(b.finish(complete([0, bytes, 0])).unwrap()).unwrap()
+    }
+    let level = LabLevel::new(1).unwrap();
+    let first = make_report([2, 0, 1], [1, 2, 9]);
+    let v = View {
+        folder: Some(2),
+        row: 0,
+        largest_first: true,
+        report: true,
+        light: true,
+    };
+    assert_eq!(first.child(v, v.row), Some(4));
+    assert!(Focus::remember(&first, LabLevel::ROOT, v).is_none());
+    REPORT.with_borrow_mut(|r| *r = Some(Rc::new(first)));
+    STATE.set(v);
+    let (schedule, hint) = begin_refresh(level);
+    assert!(matches!(schedule, Schedule::ThreeWay));
+    assert!(REPORT.with_borrow(Option::is_none));
+    assert_eq!(PREVIEW.get().rows, [Size::Pending; 3]);
+
+    let next = make_report([1, 0, 2], [12, 7, 3]);
+    let mut after = View {
+        folder: Some(2),
+        ..STATE.get()
+    };
+    hint.unwrap().restore(&next, level, &mut after);
+    assert!(after.light && after.largest_first);
+    assert_eq!(after.row, 2);
+    let child = next.child(after, after.row).unwrap();
+    assert_eq!(child, 6);
+    assert_eq!(next.snapshot.folders()[child].name(), NAMES[2]);
+    assert_eq!(next.snapshot.folders()[child].total(), 3);
+
+    let mut root = View {
+        folder: None,
+        row: 1,
+        ..after
+    };
+    let saved = Focus::remember(&next, LabLevel::ROOT, root).unwrap();
+    let mut b = Builder::lab();
+    b.add_file(1, 100).unwrap();
+    b.add_file(2, 1).unwrap();
+    let fresh = Report::new(b.finish(complete([100, 1, 0])).unwrap()).unwrap();
+    root.row = 0;
+    saved.restore(&fresh, LabLevel::ROOT, &mut root);
+    assert_eq!(fresh.child(root, root.row), Some(1));
+    reset_view();
 }

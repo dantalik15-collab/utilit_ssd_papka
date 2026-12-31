@@ -11,7 +11,12 @@ fn paint(
     light: bool,
     submit: impl FnOnce(HDC, Plan, &[u32]) -> Check<()>,
 ) -> Check<()> {
-    raster::paint(frame, light, frame.level.examples(), submit)
+    raster::paint(
+        frame,
+        light,
+        folder_meter::lab::IndicatorSource::Example(frame.level),
+        submit,
+    )
 }
 
 pub fn prepare(window: HWND, frame: &Frame, light: bool) -> Check<folder_meter::binding::Bounds> {

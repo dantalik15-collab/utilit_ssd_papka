@@ -2,7 +2,7 @@
 use super::{tests::Fixture, *};
 use folder_meter::{
     binding::{Bounds, Header, Layout, Row, RuntimeId, Shell, SizeCell, Trial},
-    lab::LabLevel,
+    lab::{IndicatorSource, LabLevel},
     overlay::{Frame as ViewFrame, Plan},
     snapshot::Snapshot,
 };
@@ -125,8 +125,25 @@ fn check_pixels(pixels: &[u32], p: Plan, order: [usize; 3], light: bool, widths:
 // pixels and the selected snapshot children for input to the rasterizer.
 pub(super) fn verify_nested(snapshot: &Snapshot, allocated: &[u128]) {
     let mut rendered = 0;
+    let mut rejected = 0;
     for (depth, &local) in allocated.iter().enumerate() {
         let level = LabLevel::new(depth as u8).unwrap();
+        for target in 0..allocated.len() {
+            if target == depth {
+                continue;
+            }
+            let (wrong, _) = test_frame(LabLevel::new(target as u8).unwrap(), ORDERS[0]);
+            assert_eq!(
+                crate::raster::paint(
+                    &wrong,
+                    false,
+                    IndicatorSource::Snapshot(level, snapshot),
+                    |_, _, _| panic!("mismatched frame published"),
+                ),
+                Err("wrong measurement parent")
+            );
+            rejected += 1;
+        }
         let (_, children) = level.resolve(snapshot).unwrap();
         let sizes = children.map(|id| snapshot.folders()[id].total());
         let below = allocated[depth + 1..].iter().sum::<u128>();
@@ -137,15 +154,22 @@ pub(super) fn verify_nested(snapshot: &Snapshot, allocated: &[u128]) {
         for order in ORDERS {
             let (frame, _) = test_frame(level, order);
             for light in [false, true] {
-                crate::raster::paint(&frame, light, sizes, |_, plan, pixels| {
-                    check_pixels(pixels, plan, order, light, widths);
-                    Ok(())
-                })
+                crate::raster::paint(
+                    &frame,
+                    light,
+                    IndicatorSource::Snapshot(level, snapshot),
+                    |_, plan, pixels| {
+                        check_pixels(pixels, plan, order, light, widths);
+                        Ok(())
+                    },
+                )
                 .unwrap();
                 rendered += 1;
             }
         }
     }
+    assert_eq!(rejected, allocated.len() * (allocated.len() - 1));
+    println!("LAB_PARENT mismatched={rejected} published=0");
     assert_eq!(rendered, allocated.len() * 12);
     println!(
         "LAB_NESTED levels={} frames={rendered} rows={}",
@@ -165,18 +189,16 @@ fn paint_live(
         return Err("wrong measurement parent");
     }
     let rows = s.cached()?.ok_or("no complete result")?;
-    let mut sizes = [0; 3];
-    for (i, row) in rows.iter().enumerate() {
-        let Size::Complete(n) = row.size else {
-            return Err("not complete");
-        };
-        sizes[i] = n;
-    }
-    crate::raster::paint(frame, light, sizes, |_, plan, pixels| {
-        s.boundary()?;
-        inspect(pixels, plan);
-        Ok(())
-    })
+    crate::raster::paint(
+        frame,
+        light,
+        IndicatorSource::Roots(&rows),
+        |_, plan, pixels| {
+            s.boundary()?;
+            inspect(pixels, plan);
+            Ok(())
+        },
+    )
 }
 
 #[test]
@@ -317,10 +339,15 @@ fn nested_prepared_frame_does_not_escape_after_watch_or_object_change() {
         let (_, ids) = frame.level.resolve(&snapshot).unwrap();
         let sizes = ids.map(|id| snapshot.folders()[id].total());
         assert_eq!(sizes, [0, 0, bytes]);
-        crate::raster::paint(&frame, false, sizes, |_, plan, pixels| {
-            check_pixels(pixels, plan, [2, 0, 1], false, [0, 0, 112]);
-            Ok(())
-        })
+        crate::raster::paint(
+            &frame,
+            false,
+            IndicatorSource::Snapshot(level, &snapshot),
+            |_, plan, pixels| {
+                check_pixels(pixels, plan, [2, 0, 1], false, [0, 0, 112]);
+                Ok(())
+            },
+        )
         .unwrap();
         (session, sizes)
     };

@@ -120,3 +120,95 @@ impl LabLevel {
         }
     }
 }
+
+/// A selection hint, never a filesystem ID or permission to reuse a result.
+/// The key is the index in NAMES, not the old row or the snapshot node ID.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Selection {
+    level: LabLevel,
+    key: usize,
+}
+
+impl Selection {
+    pub fn remember(
+        level: LabLevel,
+        snapshot: &Snapshot,
+        parent: usize,
+        child: usize,
+    ) -> Option<Self> {
+        let (expected, ids) = level.resolve(snapshot).ok()?;
+        if parent != expected {
+            return None;
+        }
+        let key = ids.iter().position(|&id| id == child)?;
+        Some(Self { level, key })
+    }
+
+    /// Return the slot in the NEW parent's unsorted children.
+    pub fn restore(self, level: LabLevel, snapshot: &Snapshot, parent: usize) -> Option<usize> {
+        if self.level != level {
+            return None;
+        }
+        let (expected, ids) = level.resolve(snapshot).ok()?;
+        if expected != parent {
+            return None;
+        }
+        let (owner, slot) = snapshot.folders()[ids[self.key]].parent()?;
+        (owner == parent).then_some(slot)
+    }
+}
+
+/// Input to the three-cell lab renderer. Borrow the complete source until
+/// paint rather than storing a loose array of numbers next to coordinates.
+pub enum IndicatorSource<'a> {
+    Example(LabLevel),
+    Snapshot(LabLevel, &'a Snapshot),
+    Roots(&'a [crate::scan::Reading; 3]),
+}
+
+pub struct Indicators {
+    bytes: [u128; 3],
+    total: u128,
+}
+
+impl IndicatorSource<'_> {
+    pub fn bind(self, target: LabLevel) -> Check<Indicators> {
+        use crate::Size;
+        let bytes = match self {
+            Self::Example(level) if level == target => level.examples(),
+            Self::Snapshot(level, snapshot) if level == target => {
+                let (_, ids) = level.resolve(snapshot)?;
+                ids.map(|id| snapshot.folders()[id].total())
+            }
+            Self::Roots(rows) if target == LabLevel::ROOT => {
+                let mut bytes = [0; 3];
+                for (value, row) in bytes.iter_mut().zip(rows) {
+                    let Size::Complete(n) = row.size else {
+                        return Err("not complete");
+                    };
+                    if row.skipped != 0 || row.denied != 0 || row.hard_links != 0 {
+                        return Err("not complete");
+                    }
+                    *value = n;
+                }
+                bytes
+            }
+            _ => return Err("wrong measurement parent"),
+        };
+        let total = bytes
+            .into_iter()
+            .try_fold(0u128, u128::checked_add)
+            .ok_or("lab size overflow")?;
+        Ok(Indicators { bytes, total })
+    }
+}
+
+impl Indicators {
+    pub fn bytes(&self) -> [u128; 3] {
+        self.bytes
+    }
+
+    pub fn widths(&self, width: u32) -> [u32; 3] {
+        self.bytes.map(|n| crate::pixels(n, self.total, width))
+    }
+}

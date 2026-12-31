@@ -1,7 +1,8 @@
 //! One immutable, premultiplied BGRA surface. The DC never reads the screen.
 use crate::common::Check;
 use folder_meter::{
-    ByteSize, Language, Level, Size,
+    ByteSize, Language,
+    lab::IndicatorSource,
     label::Label,
     overlay::{Frame, Plan},
 };
@@ -40,21 +41,17 @@ fn tint(rgb: u32, alpha: u32) -> u32 {
 pub(crate) fn paint(
     frame: &Frame,
     light: bool,
-    sizes: [u128; 3],
+    source: IndicatorSource<'_>,
     submit: impl FnOnce(HDC, Plan, &[u32]) -> Check<()>,
 ) -> Check<()> {
     if !(96..=480).contains(&frame.dpi) {
         return Err("DPI");
     }
+    let indicators = source.bind(frame.level)?;
+    let sizes = indicators.bytes();
     let label =
         |n| Label::new(format_args!("Тест {}", ByteSize(n, Language::Ru))).ok_or("lab label");
     let mut labels = [label(sizes[0])?, label(sizes[1])?, label(sizes[2])?];
-    let mut level = Level::try_new(1, 3, 1024).ok_or("lab level")?;
-    for (i, n) in sizes.into_iter().enumerate() {
-        if !level.accept(level.ticket(i).ok_or("lab row")?, Size::Complete(n)) {
-            return Err("lab sizes");
-        }
-    }
     let (fill, track, text) = if light {
         (0x993f55, 0xf0dfe3, 0x231f23)
     } else {
@@ -148,8 +145,9 @@ pub(crate) fn paint(
             *color = tint(text, *color & 255);
         }
         if p.track > 0 {
-            for (i, c) in frame.cells.iter().enumerate() {
-                let n = level.bar(i, p.track as u32).ok_or("lab bar")?.pixels as i32;
+            let widths = indicators.widths(p.track as u32);
+            for (c, width) in frame.cells.iter().zip(widths) {
+                let n = width as i32;
                 let top = c.top - p.strip.top + (c.bottom - c.top - p.thickness) / 2;
                 for y in 0..p.thickness {
                     for x in 0..p.track {

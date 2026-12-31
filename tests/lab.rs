@@ -171,3 +171,101 @@ fn nested_view_rejects_missing_extra_duplicate_and_lookalike_siblings() {
             .is_err()
     );
 }
+
+#[test]
+fn indicators_require_the_requested_parent_and_fresh_membership() {
+    use folder_meter::lab::{IndicatorSource, Selection};
+    let old = measured_tree(&[NAMES[2], NAMES[1], NAMES[0]], LAST_LEVEL);
+    let new = measured_tree(&[NAMES[1], NAMES[0], NAMES[2]], LAST_LEVEL);
+    for depth in 0..=LAST_LEVEL {
+        let level = LabLevel::new(depth).unwrap();
+        let (old_parent, old_ids) = level.resolve(&old).unwrap();
+        let (new_parent, new_ids) = level.resolve(&new).unwrap();
+        let data = IndicatorSource::Snapshot(level, &new).bind(level).unwrap();
+        assert_eq!(data.bytes(), new_ids.map(|id| new.folders()[id].total()));
+        for (key, id) in old_ids.into_iter().enumerate() {
+            let selection = Selection::remember(level, &old, old_parent, id).unwrap();
+            let slot = selection.restore(level, &new, new_parent).unwrap();
+            assert_eq!(new.folders()[new_parent].children()[slot], new_ids[key]);
+            assert_eq!(
+                new.child_bar(new_parent, slot, 112).unwrap().pixels,
+                data.widths(112)[key]
+            );
+            assert!(Selection::remember(level, &old, old_parent, old_parent).is_none());
+            assert!(selection.restore(level, &new, new_ids[key]).is_none());
+            for other in 0..=LAST_LEVEL {
+                if other == depth {
+                    continue;
+                }
+                let wrong = LabLevel::new(other).unwrap();
+                assert!(selection.restore(wrong, &new, new_parent).is_none());
+                assert!(IndicatorSource::Snapshot(level, &new).bind(wrong).is_err());
+                assert!(IndicatorSource::Example(level).bind(wrong).is_err());
+            }
+        }
+    }
+    let missing = measured_tree(&NAMES[..2], 1);
+    let first = LabLevel::new(1).unwrap();
+    let (parent, ids) = first.resolve(&old).unwrap();
+    let hint = Selection::remember(first, &old, parent, ids[1]).unwrap();
+    assert!(hint.restore(first, &missing, 2).is_none());
+    assert!(
+        IndicatorSource::Snapshot(first, &missing)
+            .bind(first)
+            .is_err()
+    );
+}
+
+#[test]
+fn root_indicator_input_rejects_nonfinal_or_inconsistent_results() {
+    use folder_meter::{Size, lab::IndicatorSource, scan::Reading};
+    let complete = |n| Reading {
+        size: Size::Complete(n),
+        ..Reading::default()
+    };
+    let mut rows = [complete(0); 3];
+    let bind = |rows: &[Reading; 3]| IndicatorSource::Roots(rows).bind(LabLevel::ROOT);
+    assert_eq!(bind(&rows).unwrap().widths(112), [0; 3]);
+    assert!(
+        IndicatorSource::Roots(&rows)
+            .bind(LabLevel::new(1).unwrap())
+            .is_err()
+    );
+    for i in 0..3 {
+        for size in [
+            Size::Partial(10),
+            Size::Pending,
+            Size::Denied,
+            Size::Skipped,
+            Size::Limited,
+            Size::Snapshot(10),
+            Size::Failed,
+            Size::Changed,
+        ] {
+            rows[i].size = size;
+            assert!(bind(&rows).is_err());
+        }
+        for r in [
+            Reading {
+                skipped: 1,
+                ..complete(0)
+            },
+            Reading {
+                denied: 1,
+                ..complete(0)
+            },
+            Reading {
+                hard_links: 1,
+                ..complete(0)
+            },
+        ] {
+            rows[i] = r;
+            assert!(bind(&rows).is_err());
+        }
+        rows[i] = complete(0);
+    }
+    rows = [complete(u128::MAX - 1), complete(1), complete(0)];
+    assert_eq!(bind(&rows).unwrap().widths(112), [112, 0, 0]);
+    rows[2] = complete(1);
+    assert!(bind(&rows).is_err());
+}

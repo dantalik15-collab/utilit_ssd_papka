@@ -3,7 +3,7 @@ use folder_meter::snapshot::{Folder, Snapshot};
 use folder_meter::{ByteSize, Language, Level, Size, format_bytes, label::Label};
 use folder_meter::{
     binding::NAMES,
-    lab::LabLevel,
+    lab::{LabLevel, Selection},
     progress::{Job, Preview, Scan, Update},
     scan::{Reading, Schedule},
 };
@@ -907,17 +907,57 @@ impl Active {
     }
 }
 
-fn begin_refresh(level: LabLevel) -> Schedule {
-    // Nested launches suppress all previews. No ordering hint is needed.
-    let schedule = REPORT.with_borrow(|report| {
-        report
+// Keep only a fixed lab key and sort direction for one F5. Never keep
+// the previous tree, row number, node IDs or measured values in the hint.
+struct Focus {
+    selected: Selection,
+    largest_first: bool,
+}
+
+impl Focus {
+    fn remember(report: &Report, level: LabLevel, view: View) -> Option<Self> {
+        // Avoid building an unrelated folder's sort order just to leave it.
+        let current = report.current(view);
+        if current.depth() != u32::from(level.depth()) || current.children().len() != NAMES.len() {
+            return None;
+        }
+        let selected = Selection::remember(
+            level,
+            &report.snapshot,
+            view.folder.unwrap_or(0),
+            report.child(view, view.row)?,
+        )?;
+        Some(Self {
+            selected,
+            largest_first: view.largest_first,
+        })
+    }
+
+    fn restore(self, report: &Report, level: LabLevel, view: &mut View) {
+        if let Some(slot) = self
+            .selected
+            .restore(level, &report.snapshot, view.folder.unwrap_or(0))
+        {
+            view.largest_first = self.largest_first;
+            view.row = report.position(*view, slot);
+        }
+    }
+}
+
+fn begin_refresh(level: LabLevel) -> (Schedule, Option<Focus>) {
+    let next = REPORT.with_borrow(|report| {
+        let schedule = report
             .as_ref()
             .filter(|_| level == LabLevel::ROOT)
             .map(|report| report.snapshot.refresh_schedule())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        let focus = report
+            .as_ref()
+            .and_then(|r| Focus::remember(r, level, STATE.get()));
+        (schedule, focus)
     });
     reset_view();
-    schedule
+    next
 }
 
 fn reset_view() {
@@ -1004,6 +1044,7 @@ fn message_loop(h: HWND, report: Option<(Scan, LabLevel)>) -> Result<()> {
             .map(|(scan, _)| Active::start(scan, Schedule::default()))
             .transpose()?;
         let mut stopped = None;
+        let mut focus: Option<Focus> = None;
         loop {
             let was_busy = active.is_some();
             if let Some(work) = &mut active {
@@ -1017,11 +1058,15 @@ fn message_loop(h: HWND, report: Option<(Scan, LabLevel)>) -> Result<()> {
                     Ok((Update::Ready(snapshot), folder)) => {
                         let next = Report::new(snapshot)
                             .ok_or_else(|| windows::core::Error::from_hresult(E_OUTOFMEMORY))?;
-                        STATE.set(View {
+                        let mut view = View {
                             folder,
                             row: 0,
                             ..STATE.get()
-                        });
+                        };
+                        if let Some(hint) = focus.take() {
+                            hint.restore(&next, level, &mut view);
+                        }
+                        STATE.set(view);
                         REPORT.with_borrow_mut(|r| *r = Some(Rc::new(next)));
                         active = None;
                         let _ = InvalidateRect(Some(h), None, false);
@@ -1029,6 +1074,7 @@ fn message_loop(h: HWND, report: Option<(Scan, LabLevel)>) -> Result<()> {
                     Ok((update @ (Update::Summary(_) | Update::Stopped(_)), _)) => {
                         // A completed worker can be retried manually. A timeout
                         // or broken channel below must instead end this process.
+                        focus = None;
                         reset_view();
                         let notice = match update {
                             Update::Summary(rows) => Notice::summary(rows),
@@ -1073,7 +1119,8 @@ fn message_loop(h: HWND, report: Option<(Scan, LabLevel)>) -> Result<()> {
                     && !was_busy
                 {
                     stopped = None;
-                    let schedule = begin_refresh(level);
+                    let (schedule, hint) = begin_refresh(level);
+                    focus = hint;
                     let _ = InvalidateRect(Some(h), None, false);
                     let _ = UpdateWindow(h);
                     active = Some(Active::start(scan, schedule)?);
