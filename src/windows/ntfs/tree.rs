@@ -15,6 +15,8 @@ use windows::Win32::System::Threading::{
 };
 
 static UNINTERRUPTED: AtomicBool = AtomicBool::new(false);
+// A cutoff for useful work, never a request to wait this long.
+const DISCOVERY_BUDGET: Duration = Duration::from_millis(500);
 
 fn check_cancelled(stop: &AtomicBool) -> Check<()> {
     if stop.load(Ordering::Acquire) {
@@ -184,7 +186,7 @@ impl Branch {
             name: wide,
             directory: true,
         })?;
-        Self::from_metadata(parent, slot, vol, entry, meta)
+        Self::from_metadata(parent, slot, vol, entry, &meta)
     }
 
     fn from_metadata(
@@ -192,22 +194,19 @@ impl Branch {
         slot: usize,
         vol: u64,
         entry: Entry,
-        meta: Owned,
+        meta: &Owned,
     ) -> Check<Self> {
         #[cfg(test)]
         let mut detail = flat::detail(slot);
-        validate_directory(&meta, entry, vol)?;
+        validate_directory(meta, entry, vol)?;
         #[cfg(test)]
         detail("validate");
-        let h = for_listing(&meta)?;
+        let h = for_listing(meta)?;
         #[cfg(test)]
         detail("listing");
         verify(parent, &h, NAMES[slot], true, vol, entry)?;
         #[cfg(test)]
         detail("verify_listing");
-        drop(meta);
-        #[cfg(test)]
-        detail("close_metadata");
         Ok(Self {
             stack: vec![Frame::new(h, entry, slot + 1, None)],
             spare: None,
@@ -487,6 +486,7 @@ impl<'a> Session<'a> {
     // Consume a failed session. No rows, cache entries, paths, or handles
     // survive. Only a new, fully watched session can measure anything.
     fn prepare_retry(mut self, pause: Instant) -> Check<()> {
+        check_budget(self.stop, self.started)?;
         self.cache = None;
         self.confirmed = Default::default();
         self.watch = Watch::for_discovery(&self.folder)?;
@@ -495,12 +495,12 @@ impl<'a> Session<'a> {
         let mut remaining = 256;
         'roots: for (i, &entry) in self.anchors.iter().enumerate() {
             self.boundary()?;
-            if pause.elapsed() >= Duration::from_millis(100) {
+            if remaining == 0 || pause.elapsed() >= DISCOVERY_BUDGET {
                 break;
             }
             let mut branch = Branch::start(&self.folder, i, self.volume, entry)?;
             loop {
-                if remaining == 0 || pause.elapsed() >= Duration::from_millis(100) {
+                if remaining == 0 || pause.elapsed() >= DISCOVERY_BUDGET {
                     break 'roots;
                 }
                 remaining -= 1;
@@ -520,7 +520,7 @@ impl<'a> Session<'a> {
         );
         self.boundary()
     }
-    fn start_branch(&self, slot: usize, confirmed: Option<Owned>) -> Check<Branch> {
+    fn start_branch(&self, slot: usize, confirmed: Option<&Owned>) -> Check<Branch> {
         let entry = self.anchors[slot];
         let Some(meta) = confirmed else {
             return Branch::start(&self.folder, slot, self.volume, entry);
@@ -529,7 +529,7 @@ impl<'a> Session<'a> {
         // before requesting LIST_DIRECTORY, then verify the listing itself.
         #[cfg(test)]
         let mut detail = flat::detail(slot);
-        verify(&self.folder, &meta, NAMES[slot], true, self.volume, entry)?;
+        verify(&self.folder, meta, NAMES[slot], true, self.volume, entry)?;
         #[cfg(test)]
         detail("recheck_parent");
         self.check()?;
@@ -576,8 +576,9 @@ impl<'a> Session<'a> {
                     if let Some(expected) = self.target {
                         volume::verify(expected)?;
                     }
-                    branches[i] = Some(match self.start_branch(i, confirmed[i].take()) {
+                    branches[i] = Some(match self.start_branch(i, confirmed[i].as_ref()) {
                         Err(DENIED) => {
+                            drop(confirmed[i].take());
                             self.boundary()?;
                             return Ok(Step::RootDenied);
                         }
@@ -599,6 +600,13 @@ impl<'a> Session<'a> {
                     flat::mark("wide_first");
                 }
                 if matches!(step, Step::End | Step::Limit) {
+                    // Closing a wide root can stall the worker. Do it when
+                    // the cursor is finished, before handing out its result.
+                    #[cfg(test)]
+                    let mut detail = flat::detail(i);
+                    drop(confirmed[i].take());
+                    #[cfg(test)]
+                    detail("close_metadata");
                     branches[i] = None;
                     self.boundary()?;
                 } else {
@@ -1488,7 +1496,8 @@ mod tests {
         fs::rename(f.branch(0), &moved).unwrap();
         fs::create_dir(f.branch(0)).unwrap();
         ITEM_OPENS.set(0);
-        let result = session.start_branch(0, original);
+        let result = session.start_branch(0, original.as_ref());
+        drop(original);
         fs::remove_dir(f.branch(0)).unwrap();
         fs::rename(moved, f.branch(0)).unwrap();
         assert_eq!(result.err(), Some("directory membership changed"));
@@ -1496,6 +1505,25 @@ mod tests {
         assert_eq!(ITEM_OPENS.get(), 0);
         assert!(session.confirmed.iter().all(Option::is_none));
         println!("LAB_REUSE moved=rejected opened_files=0");
+    }
+
+    #[test]
+    fn native_retry_discovery_respects_elapsed_time_and_cancellation() {
+        let f = Fixture::create("retrybudget");
+        let root = f.handle();
+        let stop = AtomicBool::new(false);
+        for (elapsed, expected) in [(Duration::from_millis(120), 2), (DISCOVERY_BUDGET, 1)] {
+            let session = Session::start(&root, None, &stop).unwrap();
+            PINNED_OPENS.set([0, 0]);
+            session.prepare_retry(Instant::now() - elapsed).unwrap();
+            // Confirm once in both cases. Only the unexpired case can list.
+            assert_eq!(PINNED_OPENS.get()[1], expected);
+        }
+        let session = Session::start(&root, None, &stop).unwrap();
+        PINNED_OPENS.set([0, 0]);
+        stop.store(true, Ordering::Release);
+        assert_eq!(session.prepare_retry(Instant::now()), Err("scan cancelled"));
+        assert_eq!(PINNED_OPENS.get()[1], 0);
     }
 
     #[test]
