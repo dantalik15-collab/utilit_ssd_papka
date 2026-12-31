@@ -414,8 +414,14 @@ impl<'a> Session<'a> {
         let anchor = |slot| {
             checkpoint()?;
             // Close before arming the watch, as in the original discovery.
-            discover(&folder, slot, volume, pinned.map(|p| p.branches[slot]))
-                .map(|(entry, _)| entry)
+            let (entry, handle) =
+                discover(&folder, slot, volume, pinned.map(|p| p.branches[slot]))?;
+            #[cfg(test)]
+            let mut detail = flat::detail(slot);
+            drop(handle);
+            #[cfg(test)]
+            detail("close_before_watch");
+            Ok(entry)
         };
         let anchors = [anchor(0)?, anchor(1)?, anchor(2)?];
         #[cfg(test)]
@@ -739,7 +745,7 @@ fn scan_lab(
             }
             let Some((i, r)) = event else {
                 println!(
-                    "Дерево изменилось. Предварительные числа отозваны. Повторный расчёт через 150 мс."
+                    "Дерево изменилось. Предварительные числа отозваны. Повторный расчёт не раньше чем через 150 мс."
                 );
                 return;
             };

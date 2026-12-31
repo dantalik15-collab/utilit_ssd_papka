@@ -241,14 +241,21 @@ fn compare_start(root: &Owned, target: Option<Volume>, small: u128) {
             }
         }
     }
+    let faster = times[1]
+        .iter()
+        .zip(&times[0])
+        .filter(|(new, old)| new < old)
+        .count();
+    println!("LAB_COMPARE faster={faster} pairs={PAIRS}");
     for (mode, mut samples) in times.into_iter().enumerate() {
         samples.sort_unstable();
+        let percentile = |p: usize| samples[(PAIRS * p).div_ceil(100) - 1].as_micros();
         println!(
             "LAB_COMPARE reuse={} pairs={PAIRS} p50_us={} p95_us={} max_us={}",
             mode == 1,
-            samples[19].as_micros(),
-            samples[37].as_micros(),
-            samples[39].as_micros()
+            percentile(50),
+            percentile(95),
+            percentile(100)
         );
     }
 }
