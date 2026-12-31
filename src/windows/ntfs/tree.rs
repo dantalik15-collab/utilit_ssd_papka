@@ -150,9 +150,54 @@ fn confirm_roots(parent: &Owned, vol: u64, anchors: &[Entry; 3]) -> Check<()> {
     Ok(())
 }
 
+// Some newly populated NTFS directories notify on the first handle close.
+// On the middle attempt only, group a short burst of such closes. Keep the
+// original watch armed and release everything BEFORE accepting the scan.
+// Never pool a file, an enumeration buffer, or an active directory cursor.
+struct CloseBatch {
+    enabled: bool,
+    since: Option<Instant>,
+    handles: Vec<Owned>,
+}
+
+impl CloseBatch {
+    const LIMIT: usize = 128;
+    const WINDOW: Duration = Duration::from_millis(75);
+
+    fn new(enabled: bool) -> Self {
+        Self {
+            enabled,
+            since: None,
+            handles: Vec::new(),
+        }
+    }
+
+    fn defer(&mut self, directory: Owned) {
+        if self.enabled {
+            self.since.get_or_insert_with(Instant::now);
+            self.handles.push(directory);
+            if self.handles.len() == Self::LIMIT {
+                self.release();
+            }
+        }
+    }
+
+    fn expire(&mut self) {
+        if self.since.is_some_and(|t| t.elapsed() >= Self::WINDOW) {
+            self.release();
+        }
+    }
+
+    fn release(&mut self) {
+        self.enabled = false;
+        self.since = None;
+        self.handles.clear();
+    }
+}
+
 struct Branch {
     stack: Vec<Frame>,
-    // Only the buffer survives a pop, never the handle, name or cursor.
+    // Only the buffer is reused, never the handle, name or cursor.
     // Having a spare implies the stack is below its depth limit.
     spare: Option<Box<Page>>,
     visited: u32,
@@ -199,9 +244,15 @@ impl Branch {
         Ok(())
     }
 
-    fn advance(&mut self, s: &Session<'_>, outline: Option<&mut Builder>) -> Check<Step> {
+    fn advance(
+        &mut self,
+        s: &Session<'_>,
+        outline: Option<&mut Builder>,
+        closes: &mut CloseBatch,
+    ) -> Check<Step> {
         let mut name_buf = [0u16; 255];
         loop {
+            closes.expire();
             s.check()?;
             let Some(frame) = self.stack.last() else {
                 return Ok(Step::End);
@@ -213,7 +264,11 @@ impl Branch {
                 let frame = self.stack.last_mut().ok_or("lost cursor")?;
                 if !frame.refill()? {
                     frame.validate(s.volume)?;
-                    self.spare = self.stack.pop().map(|old| old.page);
+                    let old = self.stack.pop().ok_or("lost cursor")?;
+                    self.spare = Some(old.page);
+                    if !self.stack.is_empty() {
+                        closes.defer(old.handle);
+                    }
                     continue;
                 }
             }
@@ -274,6 +329,7 @@ impl Branch {
                 };
                 self.stack
                     .push(Frame::new(listing, entry, node, self.spare.take()));
+                closes.defer(h);
                 return Ok(Step::Enter);
             }
             let stat = info!(h, FileStandardInfo, FILE_STANDARD_INFO);
@@ -402,8 +458,15 @@ impl<'a> Session<'a> {
         validate_directory(&self.folder, self.lab, self.volume)?;
         self.check()
     }
+    #[cfg(test)]
     fn read(&mut self, ready: impl FnMut(usize, Reading)) -> Check<([Reading; 3], bool)> {
-        self.read_into(Schedule::default(), ready, None, &mut |_| {})
+        self.read_into(
+            Schedule::default(),
+            ready,
+            None,
+            &mut |_| {},
+            CloseBatch::new(false),
+        )
     }
     /// A renderer must never start a fresh traversal to replace a lost hit.
     /// Any failed validation consumes this session's cache permanently.
@@ -428,6 +491,7 @@ impl<'a> Session<'a> {
         ready: impl FnMut(usize, Reading),
         mut outline: Option<&mut Builder>,
         progress: &mut dyn FnMut(u32),
+        mut closes: CloseBatch,
     ) -> Check<([Reading; 3], bool)> {
         if let Some(rows) = self.cached()? {
             return Ok((rows, true));
@@ -475,10 +539,11 @@ impl<'a> Session<'a> {
                         flat::mark(if i == 0 { "wide_open" } else { "small_open" });
                     }
                 }
-                let step = branches[i]
-                    .as_mut()
-                    .ok_or("branch")?
-                    .advance(self, outline.as_deref_mut())?;
+                let step = branches[i].as_mut().ok_or("branch")?.advance(
+                    self,
+                    outline.as_deref_mut(),
+                    &mut closes,
+                )?;
                 #[cfg(test)]
                 if visited == 0 {
                     flat::mark("wide_first");
@@ -497,6 +562,7 @@ impl<'a> Session<'a> {
             },
             ready,
         )?;
+        drop(closes);
         self.check()?;
         confirm_roots(&self.folder, self.volume, &self.anchors)?;
         self.boundary()?;
@@ -548,6 +614,7 @@ fn cold_with<'a>(
             |slot, row| emit(Some((slot, row))),
             outline.as_deref_mut(),
             progress,
+            CloseBatch::new(pass == 2),
         ) {
             Ok((rows, false)) => return Ok((session, rows)),
             Ok((_, true)) => return Err("unexpected cache hit"),
@@ -596,7 +663,7 @@ fn scan_lab(
     check_cancelled(stop)?;
     let (target, root) = lab_root()?;
     let console = outline.is_none();
-    let (mut session, rows) = cold_with(
+    let (session, rows) = cold_with(
         &root,
         Some(target),
         stop,
@@ -626,18 +693,21 @@ fn scan_lab(
             println!("+{:?}  {}  {text}", started.elapsed(), NAMES[i]);
         },
     )?;
-    if rows.iter().all(|r| matches!(r.size, Size::Complete(_))) {
+    finish_scan(session, rows, console)
+}
+
+fn finish_scan(mut session: Session<'_>, rows: [Reading; 3], console: bool) -> Check<[Reading; 3]> {
+    // read_into already confirmed all three roots. Only --tree-d measures a
+    // second lookup. A diagnostic cache miss must never start another scan.
+    if console && rows.iter().all(|r| matches!(r.size, Size::Complete(_))) {
         let now = Instant::now();
-        let (again, hit) = session.read(|_, _| {})?;
-        if !hit || rows != again {
+        if session.cached()? != Some(rows) {
             return Err("cache mismatch");
         }
-        if console {
-            println!(
-                "Повтор с проверкой корня без обхода потомков за {:?}",
-                now.elapsed()
-            );
-        }
+        println!(
+            "Повтор с проверкой корня без обхода потомков за {:?}",
+            now.elapsed()
+        );
     }
     session.boundary()?;
     drop(session);
@@ -1326,6 +1396,76 @@ mod tests {
     }
 
     #[test]
+    fn native_deferred_directory_closes_are_bounded_and_do_not_hide_changes() {
+        let mut f = Fixture::create("batch");
+        let path = f.branch(0).join("active.bin");
+        f.write(path.clone(), 4096);
+        let root = f.handle();
+        let session = Session::start(&root, None, &UNINTERRUPTED).unwrap();
+        let next = || for_listing(&session.folder).unwrap();
+        let mut immediate = CloseBatch::new(false);
+        immediate.defer(next());
+        assert_eq!(immediate.handles.capacity(), 0);
+        let mut full = CloseBatch::new(true);
+        for i in 1..CloseBatch::LIMIT {
+            full.defer(next());
+            assert_eq!(full.handles.len(), i);
+        }
+        full.defer(next());
+        assert!(full.handles.is_empty());
+        full.defer(next());
+        assert!(full.handles.is_empty());
+        let mut timed = CloseBatch::new(true);
+        timed.defer(next());
+        timed.since = Some(Instant::now() - CloseBatch::WINDOW);
+        timed.expire();
+        assert!(!timed.enabled && timed.handles.is_empty());
+        let mut live = CloseBatch::new(true);
+        live.defer(next());
+        let mut writer = OpenOptions::new().append(true).open(path).unwrap();
+        writer.write_all(&[1; 4096]).unwrap();
+        drop(writer);
+        assert_eq!(session.watch.wait(2000), Err(super::super::watch::CHANGED));
+        drop(live);
+        assert_eq!(session.boundary(), Err(super::super::watch::CHANGED));
+        println!(
+            "LAB_HOLD cap={} expired=true changed=true",
+            CloseBatch::LIMIT
+        );
+    }
+
+    #[test]
+    fn native_report_skips_cache_benchmark_but_rejects_late_changes() {
+        let mut f = Fixture::create("finish");
+        let path = f.branch(0).join("item-final.bin");
+        f.write(path.clone(), 8192);
+        let root = f.handle();
+        for console in [false, true] {
+            let (session, rows) = cold(&root, None, None, |_| {}).unwrap();
+            PINNED_OPENS.set([0, 0]);
+            ITEM_OPENS.set(0);
+            assert_eq!(finish_scan(session, rows, console).unwrap(), rows);
+            assert_eq!(PINNED_OPENS.get()[1], u32::from(console));
+            assert_eq!(ITEM_OPENS.get(), 0);
+        }
+        let (mut session, rows) = cold(&root, None, None, |_| {}).unwrap();
+        session.cache = Some(Cache::default());
+        ITEM_OPENS.set(0);
+        assert_eq!(finish_scan(session, rows, true), Err("cache mismatch"));
+        assert_eq!(ITEM_OPENS.get(), 0);
+        let (session, rows) = cold(&root, None, None, |_| {}).unwrap();
+        let mut writer = OpenOptions::new().append(true).open(path).unwrap();
+        writer.write_all(&[1; 4096]).unwrap();
+        drop(writer);
+        assert_eq!(session.watch.wait(2000), Err(super::super::watch::CHANGED));
+        assert_eq!(
+            finish_scan(session, rows, false),
+            Err(super::super::watch::CHANGED)
+        );
+        println!("LAB_FINISH report_reopens=0 cache_miss_rescans=0 late_write=rejected");
+    }
+
+    #[test]
     fn native_first_directory_notification_stages() {
         // Distinguish delayed index updates from notifications explicitly
         // triggered by the writer. Never infer the writer from an event.
@@ -1423,35 +1563,29 @@ mod tests {
             let root = f.handle();
             let mut builder = Builder::lab();
             let mut resets = 0;
-            let result = cold(&root, None, Some(&mut builder), |event| {
+            let started = Instant::now();
+            let (session, rows) = cold(&root, None, Some(&mut builder), |event| {
                 resets += usize::from(event.is_none());
-            });
-            match result {
-                Ok((_session, rows)) => {
-                    println!("LAB_DEPTH fresh={fresh} resets={resets} snapshot=true");
-                    Some(builder.finish(rows).unwrap())
-                }
-                Err("frequent tree changes") if fresh => {
-                    assert_eq!(resets + 1, folder_meter::progress::ATTEMPTS);
-                    println!("LAB_DEPTH fresh=true resets={resets} snapshot=false");
-                    None
-                }
-                Err(reason) => panic!("depth scan failed: {reason}"),
-            }
+            })
+            .unwrap();
+            let rows = finish_scan(session, rows, false).unwrap();
+            let snapshot = builder.finish(rows).unwrap();
+            println!(
+                "LAB_DEPTH fresh={fresh} resets={resets} snapshot=true us={}",
+                started.elapsed().as_micros()
+            );
+            snapshot
         };
-        // The first enumeration of a newly built tree can signal changes.
-        // Keep this observation separate from the mandatory stable scan.
+        // Both the unprepared tree and the stable tree must succeed.
         let fresh = scan_levels(true);
         for dir in f.dirs.iter().rev() {
             drop(fs::read_dir(dir).unwrap());
         }
-        let stable = scan_levels(false).unwrap();
+        let stable = scan_levels(false);
         let temp = f.root.clone();
         drop(f);
         assert!(!temp.try_exists().unwrap());
-        if let Some(snapshot) = fresh {
-            verify_levels(&snapshot, &allocated);
-        }
+        verify_levels(&fresh, &allocated);
         verify_levels(&stable, &allocated);
         println!(
             "LAB_LEVELS views={} bars={} cleanup=ok",
