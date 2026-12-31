@@ -120,9 +120,18 @@ fn validate_directory(h: &Owned, stamp: Entry, volume: u64) -> Check<()> {
 // Identify the three measurement roots before starting the watch. Opening
 // these directory objects can itself make delayed NTFS index updates visible.
 // No descendant is enumerated and no size is accepted during discovery.
-fn discover(parent: &Owned, slot: usize, vol: u64, expected: Option<[u8; 16]>) -> Check<Entry> {
+fn discover(
+    parent: &Owned,
+    slot: usize,
+    vol: u64,
+    expected: Option<[u8; 16]>,
+) -> Check<(Entry, Owned)> {
+    #[cfg(test)]
+    let mut detail = flat::detail(slot);
     let name = NAMES[slot];
     let entry = lookup(parent, name, true)?;
+    #[cfg(test)]
+    detail("lookup");
     if expected.is_some_and(|id| id != entry.id) {
         return Err("measurement root changed");
     }
@@ -133,21 +142,29 @@ fn discover(parent: &Owned, slot: usize, vol: u64, expected: Option<[u8; 16]>) -
         name: wide,
         directory: true,
     })?;
+    #[cfg(test)]
+    detail("open_metadata");
     let stamp = observe(&meta, entry, vol, true)?;
+    #[cfg(test)]
+    detail("observe");
     verify(parent, &meta, name, true, vol, stamp)?;
-    Ok(stamp)
+    #[cfg(test)]
+    detail("verify");
+    Ok((stamp, meta))
 }
-fn confirm_roots(parent: &Owned, vol: u64, anchors: &[Entry; 3]) -> Check<()> {
-    for (i, expected) in anchors.iter().enumerate() {
-        let actual = discover(parent, i, vol, Some(expected.id))?;
+fn confirm_roots(parent: &Owned, vol: u64, anchors: &[Entry; 3]) -> Check<[Owned; 3]> {
+    let confirm = |i: usize| {
+        let expected = anchors[i];
+        let (actual, meta) = discover(parent, i, vol, Some(expected.id))?;
         if actual.id != expected.id
             || actual.attrs != expected.attrs
             || actual.change != expected.change
         {
             return Err("measurement root changed");
         }
-    }
-    Ok(())
+        Ok(meta)
+    };
+    Ok([confirm(0)?, confirm(1)?, confirm(2)?])
 }
 
 struct Branch {
@@ -167,9 +184,30 @@ impl Branch {
             name: wide,
             directory: true,
         })?;
+        Self::from_metadata(parent, slot, vol, entry, meta)
+    }
+
+    fn from_metadata(
+        parent: &Owned,
+        slot: usize,
+        vol: u64,
+        entry: Entry,
+        meta: Owned,
+    ) -> Check<Self> {
+        #[cfg(test)]
+        let mut detail = flat::detail(slot);
         validate_directory(&meta, entry, vol)?;
+        #[cfg(test)]
+        detail("validate");
         let h = for_listing(&meta)?;
-        verify(parent, &h, name, true, vol, entry)?;
+        #[cfg(test)]
+        detail("listing");
+        verify(parent, &h, NAMES[slot], true, vol, entry)?;
+        #[cfg(test)]
+        detail("verify_listing");
+        drop(meta);
+        #[cfg(test)]
+        detail("close_metadata");
         Ok(Self {
             stack: vec![Frame::new(h, entry, slot + 1, None)],
             spare: None,
@@ -320,6 +358,9 @@ struct Session<'a> {
     root_id: [u8; 16],
     lab: Entry,
     anchors: [Entry; 3],
+    // Attribute handles from the watched confirmation, consumed once.
+    // They never enter the size cache or the next scan attempt.
+    confirmed: [Option<Owned>; 3],
     folder: Owned,
     watch: Watch,
     started: Instant,
@@ -373,7 +414,9 @@ impl<'a> Session<'a> {
         flat::mark("lab");
         let anchor = |slot| {
             checkpoint()?;
+            // Close before arming the watch, as in the original discovery.
             discover(&folder, slot, volume, pinned.map(|p| p.branches[slot]))
+                .map(|(entry, _)| entry)
         };
         let anchors = [anchor(0)?, anchor(1)?, anchor(2)?];
         #[cfg(test)]
@@ -382,7 +425,7 @@ impl<'a> Session<'a> {
         let watch = Watch::start(&meta)?;
         #[cfg(test)]
         flat::mark("watch");
-        confirm_roots(&folder, volume, &anchors)?;
+        let confirmed = confirm_roots(&folder, volume, &anchors)?.map(Some);
         #[cfg(test)]
         flat::mark("confirm");
         let s = Self {
@@ -392,6 +435,7 @@ impl<'a> Session<'a> {
             root_id: id.FileId.Identifier,
             lab,
             anchors,
+            confirmed,
             folder,
             watch,
             started,
@@ -444,6 +488,7 @@ impl<'a> Session<'a> {
     // survive. Only a new, fully watched session can measure anything.
     fn prepare_retry(mut self, pause: Instant) -> Check<()> {
         self.cache = None;
+        self.confirmed = Default::default();
         self.watch = Watch::for_discovery(&self.folder)?;
         self.boundary()?;
         confirm_roots(&self.folder, self.volume, &self.anchors)?;
@@ -475,6 +520,21 @@ impl<'a> Session<'a> {
         );
         self.boundary()
     }
+    fn start_branch(&self, slot: usize, confirmed: Option<Owned>) -> Check<Branch> {
+        let entry = self.anchors[slot];
+        let Some(meta) = confirmed else {
+            return Branch::start(&self.folder, slot, self.volume, entry);
+        };
+        // A retained handle can outlive a rename. Check its current parent
+        // before requesting LIST_DIRECTORY, then verify the listing itself.
+        #[cfg(test)]
+        let mut detail = flat::detail(slot);
+        verify(&self.folder, &meta, NAMES[slot], true, self.volume, entry)?;
+        #[cfg(test)]
+        detail("recheck_parent");
+        self.check()?;
+        Branch::from_metadata(&self.folder, slot, self.volume, entry, meta)
+    }
     fn read_into(
         &mut self,
         schedule: Schedule,
@@ -482,6 +542,7 @@ impl<'a> Session<'a> {
         mut outline: Option<&mut Builder>,
         progress: &mut dyn FnMut(u32),
     ) -> Check<([Reading; 3], bool)> {
+        let mut confirmed = std::mem::take(&mut self.confirmed);
         if let Some(rows) = self.cached()? {
             return Ok((rows, true));
         }
@@ -515,15 +576,13 @@ impl<'a> Session<'a> {
                     if let Some(expected) = self.target {
                         volume::verify(expected)?;
                     }
-                    branches[i] = Some(
-                        match Branch::start(&self.folder, i, self.volume, self.anchors[i]) {
-                            Err(DENIED) => {
-                                self.boundary()?;
-                                return Ok(Step::RootDenied);
-                            }
-                            other => other?,
-                        },
-                    );
+                    branches[i] = Some(match self.start_branch(i, confirmed[i].take()) {
+                        Err(DENIED) => {
+                            self.boundary()?;
+                            return Ok(Step::RootDenied);
+                        }
+                        other => other?,
+                    });
                     #[cfg(test)]
                     if i < 2 {
                         flat::mark(if i == 0 { "wide_open" } else { "small_open" });
@@ -1388,6 +1447,55 @@ mod tests {
         assert_eq!(folders[grandchild].name(), "Тесты");
         assert_eq!(folders[grandchild].direct(), nested);
         assert_eq!(folders[grandchild].parent(), Some((child, 0)));
+    }
+
+    #[test]
+    fn native_confirmed_roots_are_single_use_and_released_on_cancel() {
+        let mut f = Fixture::create("singleuse");
+        let bytes = f.write(f.branch(0).join("item-root.bin"), 8192);
+        let root = f.handle();
+        let stop = AtomicBool::new(false);
+        let mut session = Session::start(&root, None, &stop).unwrap();
+        assert!(session.confirmed.iter().all(Option::is_some));
+        PINNED_OPENS.set([0, 0]);
+        let (rows, hit) = session.read(|_, _| {}).unwrap();
+        assert!(!hit);
+        assert_eq!(rows[0].size, Size::Complete(bytes));
+        // Only the final independent confirmation opens this name again.
+        assert_eq!(PINNED_OPENS.get()[1], 1);
+        assert!(session.confirmed.iter().all(Option::is_none));
+        assert_eq!(session.cached().unwrap(), Some(rows));
+        assert_eq!(PINNED_OPENS.get()[1], 2);
+        drop(session);
+        let mut cancelled = Session::start(&root, None, &stop).unwrap();
+        stop.store(true, Ordering::Release);
+        assert_eq!(
+            cancelled.read(|_, _| panic!("late row")),
+            Err("scan cancelled")
+        );
+        assert!(cancelled.confirmed.iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn native_confirmed_handle_cannot_list_a_moved_folder() {
+        let mut f = Fixture::create("staleanchor");
+        f.write(f.branch(0).join("item-original.bin"), 4096);
+        let root = f.handle();
+        let mut session = Session::start(&root, None, &UNINTERRUPTED).unwrap();
+        let original = session.confirmed[0].take();
+        assert!(original.is_some());
+        let moved = f.root.join("moved");
+        fs::rename(f.branch(0), &moved).unwrap();
+        fs::create_dir(f.branch(0)).unwrap();
+        ITEM_OPENS.set(0);
+        let result = session.start_branch(0, original);
+        fs::remove_dir(f.branch(0)).unwrap();
+        fs::rename(moved, f.branch(0)).unwrap();
+        assert_eq!(result.err(), Some("directory membership changed"));
+        assert!(session.read(|_, _| panic!("stale result")).is_err());
+        assert_eq!(ITEM_OPENS.get(), 0);
+        assert!(session.confirmed.iter().all(Option::is_none));
+        println!("LAB_REUSE moved=rejected opened_files=0");
     }
 
     #[test]

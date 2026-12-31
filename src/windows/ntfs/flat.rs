@@ -11,6 +11,20 @@ const COUNT: u32 = 100_000;
 thread_local! {
     static TRACE: std::cell::RefCell<Option<Vec<(&'static str, Instant)>>> =
         const { std::cell::RefCell::new(None) };
+    static DETAILS: std::cell::RefCell<Option<Vec<(&'static str, Duration)>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+// Subdivide the wide root only. No path, name, or handle is logged.
+pub(super) fn detail(slot: usize) -> impl FnMut(&'static str) {
+    let mut previous = (slot == 0 && DETAILS.with_borrow(Option::is_some)).then(Instant::now);
+    move |stage| {
+        if let Some(start) = previous {
+            let now = Instant::now();
+            DETAILS.with_borrow_mut(|d| d.as_mut().unwrap().push((stage, now - start)));
+            previous = Some(now);
+        }
+    }
 }
 
 pub(super) fn mark(stage: &'static str) -> Option<Instant> {
@@ -64,6 +78,7 @@ pub(super) fn run(hosted: bool) {
     unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN).unwrap() };
     for pass in ["flat_first", "flat_changed"] {
         TRACE.set(Some(Vec::with_capacity(42)));
+        DETAILS.set(Some(Vec::with_capacity(64)));
         let meter = resources::Meter::start();
         let mut outline = Builder::lab();
         let mut small_us = None;
@@ -101,6 +116,9 @@ pub(super) fn run(hosted: bool) {
         );
         let end = mark("cache_return").unwrap();
         let cache_us = end.duration_since(start).as_micros();
+        for (stage, duration) in DETAILS.take().unwrap() {
+            println!("LAB_ROOT {pass} stage={stage} ns={}", duration.as_nanos());
+        }
         let events = TRACE.take().unwrap();
         let (events, warm) = events.split_at(events.len() - 4);
         assert_eq!(
@@ -174,6 +192,7 @@ pub(super) fn run(hosted: bool) {
         drop(session);
         meter.finish(pass, 1);
     }
+    compare_start(&root, target, small);
     // SAFETY: restore the test thread before cleanup.
     unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END).unwrap() };
     let temp = files.dir.parent().unwrap().parent().unwrap().to_owned();
@@ -182,4 +201,54 @@ pub(super) fn run(hosted: bool) {
     drop(f);
     assert!(!temp.try_exists().unwrap());
     println!("LAB_FLAT cleanup=ok");
+}
+
+// Same populated tree, alternating order. No application cache survives a
+// trial. Stop both variants at the first small row, before any full scan.
+fn compare_start(root: &Owned, target: Option<Volume>, small: u128) {
+    const PAIRS: usize = 40;
+    let mut times = [[Duration::ZERO; PAIRS]; 2];
+    for pair in 0..=PAIRS {
+        for turn in 0..2 {
+            let mode = (pair + turn) % 2;
+            let stop = AtomicBool::new(false);
+            let mut outline = Builder::lab();
+            let mut elapsed = None;
+            PINNED_OPENS.set([0, 0]);
+            ITEM_OPENS.set(0);
+            let start = Instant::now();
+            let mut session = Session::start(root, target, &stop).unwrap();
+            if mode == 0 {
+                // Force the existing named-open fallback for comparison.
+                session.confirmed = Default::default();
+            }
+            let result = session.read_into(
+                Schedule::default(),
+                |slot, row| {
+                    elapsed = Some(start.elapsed());
+                    assert_eq!((slot, row.size), (1, Size::Complete(small)));
+                    stop.store(true, Ordering::Release);
+                },
+                Some(&mut outline),
+                &mut |_| {},
+            );
+            assert_eq!(result, Err("scan cancelled"));
+            assert!(session.confirmed.iter().all(Option::is_none));
+            assert_eq!(PINNED_OPENS.get()[1], [3, 2][mode]);
+            assert_eq!(ITEM_OPENS.get(), 32);
+            if pair != 0 {
+                times[mode][pair - 1] = elapsed.unwrap();
+            }
+        }
+    }
+    for (mode, mut samples) in times.into_iter().enumerate() {
+        samples.sort_unstable();
+        println!(
+            "LAB_COMPARE reuse={} pairs={PAIRS} p50_us={} p95_us={} max_us={}",
+            mode == 1,
+            samples[19].as_micros(),
+            samples[37].as_micros(),
+            samples[39].as_micros()
+        );
+    }
 }
