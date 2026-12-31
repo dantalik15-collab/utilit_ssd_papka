@@ -1,0 +1,294 @@
+//! Test harness only. A single-threaded controller launches its own image.
+//! Never launch an arbitrary path, attach to an existing process or retry
+//! without the required attributes.
+use crate::common::Owned;
+use std::{
+    io::{self, PipeReader, PipeWriter, Read, Write},
+    os::windows::{ffi::OsStrExt, io::AsRawHandle},
+    process::{Command, Stdio},
+    sync::mpsc,
+    time::{Duration, Instant},
+};
+use windows::{
+    Win32::{
+        Foundation::*,
+        System::{
+            JobObjects::*, SystemServices::PROCESS_MITIGATION_CHILD_PROCESS_POLICY, Threading::*,
+            WindowsProgramming::PROCESS_CREATION_CHILD_PROCESS_RESTRICTED,
+        },
+    },
+    core::{BOOL, PCWSTR, PWSTR},
+};
+
+const CASE: &str =
+    "ntfs::tree::indicators::native_private_pipe_delivers_only_a_complete_nested_snapshot";
+const OWNER: &str = "FOLDER_METER_TEST_CONTROLLER";
+const WORKER: &str = "FOLDER_METER_TEST_PIPE_RENDERER";
+const STOP_MS: u32 = 3000;
+
+pub enum Role {
+    Supervisor,
+    Controller,
+    Render,
+    Stall,
+}
+
+pub fn role() -> Role {
+    if std::env::var_os(WORKER).is_none() && std::env::var_os(OWNER).is_none() {
+        return Role::Supervisor;
+    }
+    assert!(
+        std::env::args_os()
+            .skip(1)
+            .eq(["--exact", CASE, "--nocapture", "--test-threads=1"])
+    );
+    match (
+        std::env::var(WORKER).as_deref(),
+        std::env::var(OWNER).as_deref(),
+    ) {
+        (Ok("paint"), Err(_)) => Role::Render,
+        (Ok("stall"), Err(_)) => Role::Stall,
+        (Err(_), Ok("1")) => Role::Controller,
+        _ => panic!("invalid test role"),
+    }
+}
+
+struct Attributes(LPPROC_THREAD_ATTRIBUTE_LIST);
+impl Drop for Attributes {
+    fn drop(&mut self) {
+        // SAFETY: created only after successful initialization, dropped
+        // before the backing storage and all three attribute values.
+        unsafe { DeleteProcThreadAttributeList(self.0) }
+    }
+}
+
+pub struct Renderer {
+    pub id: u32,
+    pub input: PipeWriter,
+    pub output: PipeReader,
+    pub requests: PipeReader,
+    // Close the sole job handle before releasing the process on unwind.
+    _job: Owned,
+    process: Owned,
+}
+
+pub fn launch(stall: bool) -> Renderer {
+    assert!(matches!(role(), Role::Controller));
+    let image = std::env::current_exe().unwrap();
+    assert!(image.is_absolute());
+    let mut path: Vec<u16> = image.as_os_str().encode_wide().collect();
+    assert!(!path.contains(&34) && !path.contains(&0));
+    path.push(0);
+    // The executable comes solely from lpApplicationName. Use a fixed argv[0].
+    let mut args: Vec<u16> = format!("fixture.exe --exact {CASE} --nocapture --test-threads=1\0")
+        .encode_utf16()
+        .collect();
+    let mode = if stall { "stall" } else { "paint" };
+    let mut env: Vec<u16> = format!("{WORKER}={mode}\0SystemRoot=")
+        .encode_utf16()
+        .collect();
+    env.extend(std::env::var_os("SystemRoot").unwrap().encode_wide());
+    env.extend([0, 0]);
+
+    let (stdin, input) = io::pipe().unwrap();
+    let (output, stdout) = io::pipe().unwrap();
+    let (requests, stderr) = io::pipe().unwrap();
+    let pipes = [
+        HANDLE(stdin.as_raw_handle()),
+        HANDLE(stdout.as_raw_handle()),
+        HANDLE(stderr.as_raw_handle()),
+    ];
+    // SAFETY: the controller runs a single test and never launches another
+    // process concurrently. Child endpoints are dropped on return or panic.
+    unsafe {
+        let job = Owned(CreateJobObjectW(None, PCWSTR::null()).expect("create private job"));
+        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        limits.BasicLimitInformation.LimitFlags =
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
+        limits.BasicLimitInformation.ActiveProcessLimit = 1;
+        SetInformationJobObject(
+            job.0,
+            JobObjectExtendedLimitInformation,
+            (&raw const limits).cast(),
+            size_of_val(&limits) as u32,
+        )
+        .expect("set job limits");
+        for h in pipes {
+            SetHandleInformation(h, HANDLE_FLAG_INHERIT.0, HANDLE_FLAG_INHERIT)
+                .expect("pipe inheritance");
+        }
+        let jobs = [job.0];
+        let policy = PROCESS_CREATION_CHILD_PROCESS_RESTRICTED;
+        let values = [
+            (
+                PROC_THREAD_ATTRIBUTE_JOB_LIST,
+                jobs.as_ptr().cast(),
+                size_of_val(&jobs),
+            ),
+            (
+                PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                pipes.as_ptr().cast(),
+                size_of_val(&pipes),
+            ),
+            (
+                PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY,
+                (&raw const policy).cast(),
+                size_of_val(&policy),
+            ),
+        ];
+        let count = values.len() as u32;
+        let mut bytes = 0;
+        InitializeProcThreadAttributeList(None, count, None, &mut bytes).unwrap_err();
+        assert!((1..=65536).contains(&bytes));
+        let mut storage = vec![0usize; bytes.div_ceil(size_of::<usize>())];
+        let ptr = LPPROC_THREAD_ATTRIBUTE_LIST(storage.as_mut_ptr().cast());
+        InitializeProcThreadAttributeList(Some(ptr), count, None, &mut bytes)
+            .expect("attribute storage");
+        let list = Attributes(ptr);
+        for (key, value, len) in values {
+            UpdateProcThreadAttribute(list.0, 0, key as usize, Some(value), len, None, None)
+                .unwrap_or_else(|e| panic!("attribute {key}: {e}"));
+        }
+        let startup = STARTUPINFOEXW {
+            StartupInfo: STARTUPINFOW {
+                cb: size_of::<STARTUPINFOEXW>() as u32,
+                dwFlags: STARTF_USESTDHANDLES,
+                hStdInput: pipes[0],
+                hStdOutput: pipes[1],
+                hStdError: pipes[2],
+                ..Default::default()
+            },
+            lpAttributeList: list.0,
+        };
+        let mut info = PROCESS_INFORMATION::default();
+        CreateProcessW(
+            PCWSTR(path.as_ptr()),
+            Some(PWSTR(args.as_mut_ptr())),
+            None,
+            None,
+            true,
+            EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
+            Some(env.as_ptr().cast()),
+            PCWSTR::null(),
+            &startup.StartupInfo,
+            &mut info,
+        )
+        .expect("create restricted renderer");
+        let process = Owned(info.hProcess);
+        drop(Owned(info.hThread));
+        let mut member = BOOL::default();
+        for (handle, expected) in [(process.0, true), (GetCurrentProcess(), false)] {
+            IsProcessInJob(handle, Some(job.0), &mut member).unwrap();
+            assert_eq!(member.as_bool(), expected);
+        }
+        Renderer {
+            id: info.dwProcessId,
+            input,
+            output,
+            requests,
+            _job: job,
+            process,
+        }
+    }
+}
+
+pub fn check_policy() {
+    let mut policy = PROCESS_MITIGATION_CHILD_PROCESS_POLICY::default();
+    // SAFETY: query our own process into the corresponding SDK structure.
+    unsafe {
+        GetProcessMitigationPolicy(
+            GetCurrentProcess(),
+            ProcessChildProcessPolicy,
+            (&raw mut policy).cast(),
+            size_of_val(&policy),
+        )
+        .unwrap();
+        assert_eq!(policy.Anonymous.Flags & 1, 1, "NoChildProcessCreation");
+    }
+}
+
+pub fn receive<const N: usize>(mut pipe: impl Read + Send + 'static) -> [u8; N] {
+    let (tx, rx) = mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let mut packet = [0; N];
+        let result = pipe.read_exact(&mut packet).map(|_| packet);
+        let _ = tx.send(result);
+        let mut diagnostics = Vec::new();
+        let _ = pipe.take(4096).read_to_end(&mut diagnostics);
+        if !diagnostics.is_empty() {
+            println!("{}", String::from_utf8_lossy(&diagnostics));
+        }
+    });
+    rx.recv_timeout(Duration::from_secs(10))
+        .expect("handshake timeout")
+        .expect("missing handshake")
+}
+
+pub fn finish(child: Renderer, message: &[u8]) -> String {
+    let Renderer {
+        mut input,
+        mut output,
+        process,
+        _job,
+        ..
+    } = child;
+    input.write_all(message).unwrap();
+    drop(input);
+    let mut code = 0;
+    // SAFETY: the original process handle is live through both calls.
+    unsafe {
+        assert_eq!(WaitForSingleObject(process.0, STOP_MS), WAIT_OBJECT_0);
+        GetExitCodeProcess(process.0, &mut code).unwrap();
+    }
+    let mut log = String::new();
+    output.read_to_string(&mut log).unwrap();
+    assert_eq!(code, 0, "{log}");
+    log
+}
+
+// Controller exits without dropping its job or closing the pipes explicitly.
+// The renderer is sleeping independently of the pipe, so EOF cannot stop it.
+pub fn leave_stalled_renderer() -> ! {
+    let child = launch(true);
+    assert_eq!(receive::<1>(child.requests), [1]);
+    let mut ready = *b"JOB1....";
+    ready[4..].copy_from_slice(&child.id.to_le_bytes());
+    io::stderr().write_all(&ready).unwrap();
+    let mut ack = [0];
+    io::stdin().read_exact(&mut ack).unwrap();
+    assert_eq!(ack, [1]);
+    std::process::exit(73)
+}
+
+pub fn supervise() {
+    let mut owner = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", CASE, "--nocapture", "--test-threads=1"])
+        .env_remove(WORKER)
+        .env(OWNER, "1")
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let ready = receive::<8>(owner.stderr.take().unwrap());
+    assert_eq!(&ready[..4], b"JOB1", "controller failed, {ready:?}");
+    let pid = u32::from_le_bytes(ready[4..].try_into().unwrap());
+    // SAFETY: the owner still holds the original handle and is waiting for
+    // our acknowledgement. Only request permission to wait, never to kill.
+    unsafe {
+        let observed = Owned(OpenProcess(PROCESS_SYNCHRONIZE, false, pid).unwrap());
+        assert_eq!(WaitForSingleObject(observed.0, 0), WAIT_TIMEOUT);
+        let start = Instant::now();
+        owner.stdin.take().unwrap().write_all(&[1]).unwrap();
+        assert_eq!(
+            WaitForSingleObject(HANDLE(owner.as_raw_handle()), STOP_MS),
+            WAIT_OBJECT_0
+        );
+        assert_eq!(owner.wait().unwrap().code(), Some(73));
+        let remaining = STOP_MS.saturating_sub(start.elapsed().as_millis() as u32);
+        assert_eq!(WaitForSingleObject(observed.0, remaining), WAIT_OBJECT_0);
+        println!(
+            "LAB_JOB owner_exit=73 helper_exit_us={} no_child=1 outside_owner=1",
+            start.elapsed().as_micros()
+        );
+    }
+}

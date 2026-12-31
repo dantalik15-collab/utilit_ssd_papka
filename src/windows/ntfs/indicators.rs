@@ -391,43 +391,75 @@ fn nested_prepared_frame_does_not_escape_after_watch_or_object_change() {
 // Neither the release CLI nor Explorer accepts pipe data.
 #[test]
 fn native_private_pipe_delivers_only_a_complete_nested_snapshot() {
+    use crate::helper::{self, Role};
     use folder_meter::lab::delivery::{Inbox, REQUEST, RESPONSE, Request};
-    use std::{
-        io::Read,
-        process::{Command, Stdio},
-        sync::mpsc,
-    };
-    const RENDERER: &str = "FOLDER_METER_TEST_PIPE_RENDERER";
+    use std::io::Read;
     let level = LabLevel::new(1).unwrap();
-    if std::env::var_os(RENDERER).is_some() {
-        let mut inbox = Inbox::new(u64::from(std::process::id())).unwrap();
-        let request = inbox.begin(level, Instant::now()).unwrap();
-        std::io::stderr()
-            .lock()
-            .write_all(&request.encode().unwrap())
+    match helper::role() {
+        Role::Supervisor => return helper::supervise(),
+        Role::Controller => (),
+        Role::Stall => {
+            helper::check_policy();
+            std::io::stderr().write_all(&[1]).unwrap();
+            std::thread::sleep(Duration::from_secs(15));
+            return;
+        }
+        Role::Render => {
+            helper::check_policy();
+            let mut inbox = Inbox::new(u64::from(std::process::id())).unwrap();
+            let request = inbox.begin(level, Instant::now()).unwrap();
+            std::io::stderr()
+                .lock()
+                .write_all(&request.encode().unwrap())
+                .unwrap();
+            let mut message = [0; RESPONSE];
+            let mut input = std::io::stdin().lock();
+            if let Err(e) = input.read_exact(&mut message) {
+                assert_eq!(e.kind(), std::io::ErrorKind::UnexpectedEof);
+                println!("LAB_PIPE_CLOSED");
+                return;
+            }
+            assert_eq!(input.read(&mut [0]).unwrap(), 0);
+            let prepared = inbox.stage(&message, Instant::now()).unwrap().unwrap();
+            let order = [1, 2, 0];
+            let (frame, _) = test_frame(level, order);
+            crate::raster::paint(
+                &frame,
+                false,
+                IndicatorSource::Delivered(&prepared),
+                |_, plan, pixels| {
+                    inbox.commit(&prepared, frame.level, Instant::now())?;
+                    check_pixels(pixels, plan, order, false, [28, 0, 84]);
+                    Ok(())
+                },
+            )
             .unwrap();
-        let mut message = [0; RESPONSE];
-        let mut input = std::io::stdin().lock();
-        input.read_exact(&mut message).unwrap();
-        assert_eq!(input.read(&mut [0]).unwrap(), 0);
-        let prepared = inbox.stage(&message, Instant::now()).unwrap().unwrap();
-        let order = [1, 2, 0];
-        let (frame, _) = test_frame(level, order);
-        crate::raster::paint(
-            &frame,
-            false,
-            IndicatorSource::Delivered(&prepared),
-            |_, plan, pixels| {
-                inbox.commit(&prepared, frame.level, Instant::now())?;
-                check_pixels(pixels, plan, order, false, [28, 0, 84]);
-                Ok(())
-            },
-        )
-        .unwrap();
-        assert!(inbox.stage(&message, Instant::now()).unwrap().is_none());
-        assert!(inbox.commit(&prepared, level, Instant::now()).is_err());
-        println!("LAB_PIPE_RENDERED");
-        return;
+            assert!(inbox.stage(&message, Instant::now()).unwrap().is_none());
+            assert!(inbox.commit(&prepared, level, Instant::now()).is_err());
+            println!("LAB_PIPE_RENDERED");
+            return;
+        }
+    }
+
+    let start = || {
+        let child = helper::launch(false);
+        let packet = helper::receive::<REQUEST>(child.requests.try_clone().unwrap());
+        let request = Request::decode(&packet).unwrap();
+        let expected = Inbox::new(u64::from(child.id))
+            .unwrap()
+            .begin(level, Instant::now())
+            .unwrap();
+        assert_eq!(expected, request, "unexpected fixture request");
+        (child, request)
+    };
+
+    for partial in [&[][..], &[0; RESPONSE - 1]] {
+        let (child, _) = start();
+        let log = helper::finish(child, partial);
+        assert!(
+            log.contains("LAB_PIPE_CLOSED") && !log.contains("LAB_PIPE_RENDERED"),
+            "{log}"
+        );
     }
 
     let mut f = Fixture::create("pipe");
@@ -441,67 +473,21 @@ fn native_private_pipe_delivers_only_a_complete_nested_snapshot() {
     assert!(one > 0);
     assert_eq!(three, 3 * one);
     let root = f.handle();
-    let mut child = Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "ntfs::tree::indicators::native_private_pipe_delivers_only_a_complete_nested_snapshot",
-            "--nocapture",
-            "--test-threads=1",
-        ])
-        .env(RENDERER, "1")
-        .stdin(Stdio::piped())
-        .stderr(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut input = child.stderr.take().unwrap();
-    let (tx, rx) = mpsc::sync_channel(1);
-    let reader = std::thread::spawn(move || {
-        let mut packet = [0; REQUEST];
-        if input.read_exact(&mut packet).is_ok() {
-            let _ = tx.send(packet);
-        }
-        // Keep the handle open for test harness errors until child exit.
-        let _ = std::io::copy(&mut input, &mut std::io::sink());
-    });
-    let outcome = (|| -> Check<()> {
-        let packet = rx
-            .recv_timeout(Duration::from_secs(10))
-            .map_err(|_| "missing request")?;
-        let request = Request::decode(&packet)?;
-        let expected = Inbox::new(u64::from(child.id()))?.begin(level, Instant::now())?;
-        if expected != request {
-            return Err("unexpected fixture request");
-        }
-        let mut builder = Builder::lab();
-        let (session, rows) = cold(&root, None, Some(&mut builder), |_| {})?;
-        let Some(Outcome::Full(snapshot)) = finish_scan(session, rows, Some(builder))? else {
-            return Err("missing full report");
-        };
-        let response = request.reply(&snapshot)?;
-        child
-            .stdin
-            .take()
-            .ok_or("missing pipe")?
-            .write_all(&response)
-            .map_err(|_| "pipe write")
-    })();
-    drop(child.stdin.take());
-    let start = Instant::now();
-    while child.try_wait().unwrap().is_none() {
-        if start.elapsed() >= Duration::from_secs(10) {
-            let _ = child.kill();
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    let output = child.wait_with_output().unwrap();
-    reader.join().unwrap();
-    outcome.unwrap();
-    let log = String::from_utf8_lossy(&output.stdout);
+    let (child, request) = start();
+    let mut builder = Builder::lab();
+    let (session, rows) = cold(&root, None, Some(&mut builder), |_| {}).unwrap();
+    let Some(Outcome::Full(snapshot)) = finish_scan(session, rows, Some(builder)).unwrap() else {
+        panic!("missing full report");
+    };
+    let response = request.reply(&snapshot).unwrap();
+    let log = helper::finish(child, &response);
     assert!(
-        output.status.success() && log.contains("LAB_PIPE_RENDERED"),
+        log.contains("LAB_PIPE_RENDERED") && !log.contains("LAB_PIPE_CLOSED"),
         "{log}"
     );
-    println!("LAB_PIPE request={REQUEST} response={RESPONSE} frames=1 duplicate=0");
+    println!(
+        "LAB_PIPE request={REQUEST} response={RESPONSE} frames=1 duplicate=0 empty=closed partial=closed"
+    );
+    std::io::stdout().flush().unwrap();
+    helper::leave_stalled_renderer()
 }

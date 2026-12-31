@@ -14,6 +14,9 @@ mod volume;
 
 // Measured bytes reach the Explorer rasterizer only in off-screen tests.
 #[cfg(all(test, windows))]
+#[path = "../windows/helper.rs"]
+mod helper;
+#[cfg(all(test, windows))]
 #[path = "../windows/raster.rs"]
 mod raster;
 
