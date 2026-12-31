@@ -157,3 +157,63 @@ fn late_reply_cannot_transfer_bars_to_a_parent_or_child() {
         }
     }
 }
+
+#[test]
+fn no_confirmation_preserves_time_to_destroy_the_layer() {
+    use folder_meter::overlay::next_wait;
+    let ms = Duration::from_millis;
+    for start in [0, 330, 1_000, 5_300] {
+        let start = ms(start);
+        let mut now = start;
+        let mut wakes = 0;
+        while let Ok(wait) = next_wait(now, start, None) {
+            assert!((1..=25).contains(&wait));
+            wakes += 1;
+            now += ms(u64::from(wait));
+        }
+        assert_eq!(wakes, 20);
+        assert_eq!(now - start, ms(480));
+        for delayed in [480, 490, 500, 510, 600] {
+            assert!(next_wait(start + ms(delayed), start, None).is_err());
+        }
+    }
+}
+
+#[test]
+fn wait_is_bounded_by_trial_expiry_and_next_capture() {
+    use folder_meter::overlay::next_wait;
+    let ms = Duration::from_millis;
+    assert_eq!(
+        next_wait(ms(300), ms(310), None),
+        Err("invalid capture time")
+    );
+    assert_eq!(next_wait(ms(400), ms(0), Some(ms(410))), Ok(10));
+    assert_eq!(next_wait(ms(400), ms(0), None), Ok(25));
+    assert_eq!(next_wait(ms(410), ms(0), Some(ms(410))), Ok(1));
+    assert_eq!(next_wait(ms(479), ms(0), None), Ok(1));
+    assert!(next_wait(Duration::from_micros(479_001), ms(0), None).is_err());
+    assert_eq!(next_wait(ms(5994), ms(5700), None), Ok(6));
+    assert_eq!(next_wait(ms(6000), ms(5700), None), Ok(0));
+    assert_eq!(next_wait(Duration::MAX, Duration::MAX, None), Ok(0));
+}
+
+#[test]
+fn scheduling_allows_normal_confirmation_but_not_a_stalled_provider() {
+    use folder_meter::overlay::{next_wait, refresh_after};
+    let ms = Duration::from_millis;
+    let f = frame();
+    for delay in [0, 25, 100, 160, 490, 510, 600] {
+        let interval = refresh_after(ms(delay));
+        let mut now = Duration::ZERO;
+        while now < interval {
+            let wait = next_wait(now, Duration::ZERO, Some(interval)).unwrap();
+            assert!(wait > 0);
+            now += ms(u64::from(wait));
+        }
+        assert_eq!(now, interval);
+        let delivered = now + ms(delay + 25);
+        let valid = next_wait(delivered, Duration::ZERO, None).is_ok()
+            && renew(&f, &f, Duration::ZERO, now, delivered).is_ok();
+        assert_eq!(valid, delay <= 160);
+    }
+}

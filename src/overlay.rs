@@ -100,3 +100,24 @@ pub fn refresh_after(cost: Duration) -> Duration {
         .saturating_sub(Duration::from_millis(65))
         .clamp(Duration::from_millis(250), Duration::from_millis(410))
 }
+
+/// Budget for the one-shot Windows overlay, in whole milliseconds. Zero
+/// means the trial is over, never a request to poll. Leave time to tear down
+/// the popup even if the kernel rounds the timeout to the next clock tick.
+pub fn next_wait(now: Duration, last: Duration, refresh: Option<Duration>) -> Check<u32> {
+    const RESERVE: Duration = Duration::from_millis(20);
+    const TRIAL: Duration = Duration::from_secs(6);
+    let age = now.checked_sub(last).ok_or("invalid capture time")?;
+    let left = (MAX_AGE - RESERVE).saturating_sub(age).as_millis();
+    if left == 0 {
+        return Err("geometry expired");
+    }
+    let trial = TRIAL.saturating_sub(now).as_millis();
+    let mut wait = left.min(trial).min(25);
+    if let Some(interval) = refresh {
+        // A refresh already due waits at most one tick. Never spin on a
+        // fractional millisecond or wake for an overlapping request.
+        wait = wait.min(interval.saturating_sub(age).as_millis().max(1));
+    }
+    Ok(wait as u32)
+}
