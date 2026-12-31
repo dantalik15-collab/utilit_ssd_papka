@@ -3,6 +3,11 @@
 use super::{tests::Fixture, *};
 use windows::Win32::System::Threading::THREAD_MODE_BACKGROUND_END;
 
+thread_local! {
+    pub(super) static LEGACY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(super) static CHECKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 const COUNTS: [u32; 3] = [4096, 4096, 16];
 const PAIRS: usize = 40;
 
@@ -17,7 +22,9 @@ pub(super) fn run(hosted: bool) {
     }
     let root = f.handle();
     let target = hosted.then(|| device().expect("runner drive"));
-    let plans = [Schedule::ShortStart, Schedule::default()];
+    let plans = ["alpha26", "defer"];
+    let mut cpu = [0u64; 2];
+    let mut checks = [0u64; 2];
     let mut times = [[[Duration::ZERO; PAIRS]; 2]; 2];
     let mut retries = [0; 2];
     // SAFETY: this is a dedicated test thread. Restore its priority below.
@@ -29,12 +36,15 @@ pub(super) fn run(hosted: bool) {
             let mut first = None;
             let mut resets = 0;
             ITEM_OPENS.set(0);
+            LEGACY.set(plan == 0);
+            CHECKS.set(0);
+            let ticks = super::super::load::cpu_ticks().unwrap();
             let start = Instant::now();
             let (session, rows) = cold_with(
                 &root,
                 target,
                 &UNINTERRUPTED,
-                plans[plan],
+                Schedule::default(),
                 Some(&mut outline),
                 &mut |_| {},
                 |event| match event {
@@ -46,13 +56,15 @@ pub(super) fn run(hosted: bool) {
                     Some((slot, _)) if first.is_none() => {
                         first = Some(start.elapsed());
                         assert_eq!(slot, 2);
-                        assert_eq!(ITEM_OPENS.get(), [272, 80][plan]);
+                        assert_eq!(ITEM_OPENS.get(), [80, 16][plan]);
                     }
                     Some(_) => {}
                 },
             )
             .unwrap();
             let all = start.elapsed();
+            let used = super::super::load::cpu_ticks().unwrap() - ticks;
+            LEGACY.set(false);
             assert_eq!(rows.map(|row| row.visited), COUNTS);
             assert_eq!(rows.map(|row| row.size), expected.map(Size::Complete));
             assert_eq!(ITEM_OPENS.get(), COUNTS.iter().sum::<u32>());
@@ -64,6 +76,8 @@ pub(super) fn run(hosted: bool) {
                 assert_eq!((folder.files(), folder.direct()), (count, expected[slot]));
             }
             if pair > 0 {
+                cpu[plan] += used;
+                checks[plan] += CHECKS.get();
                 retries[plan] += resets;
                 times[plan][0][pair - 1] = first.unwrap();
                 times[plan][1][pair - 1] = all;
@@ -72,12 +86,26 @@ pub(super) fn run(hosted: bool) {
     }
     // SAFETY: matches the background request on this same test thread.
     unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END).unwrap() };
+    for (i, label) in ["first", "all"].into_iter().enumerate() {
+        let wins = times[1][i]
+            .iter()
+            .zip(&times[0][i])
+            .filter(|(new, old)| new < old)
+            .count();
+        println!("LAB_COLD stage={label} faster={wins} pairs={PAIRS}");
+    }
     for (index, plan) in plans.into_iter().enumerate() {
+        println!(
+            "LAB_COLD plan={plan} cpu_100ns={} checks={} files_before_first={}",
+            cpu[index],
+            checks[index],
+            [80, 16][index]
+        );
         for (stage, mut values) in ["first", "all"].into_iter().zip(times[index]) {
             values.sort_unstable();
             let p = |rank: usize| values[(rank * PAIRS).div_ceil(100) - 1].as_nanos();
             println!(
-                "LAB_SIBLINGS plan={plan:?} stage={stage} n={PAIRS} retries={} p50_ns={} p95_ns={} max_ns={}",
+                "LAB_SIBLINGS plan={plan} stage={stage} n={PAIRS} retries={} p50_ns={} p95_ns={} max_ns={}",
                 retries[index],
                 p(50),
                 p(95),

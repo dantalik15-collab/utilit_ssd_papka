@@ -4,6 +4,8 @@ use std::time::Duration;
 
 #[derive(Debug, Clone, Copy)]
 pub enum Step {
+    /// The first page alone fills the initial turn. Keep the cursor intact.
+    Defer,
     Bytes(u64),
     Enter,
     Skip,
@@ -49,7 +51,7 @@ pub enum Schedule {
     Refresh([bool; 3]),
 }
 
-const FIRST_TURN: u32 = 32;
+pub const FIRST_TURN: u32 = 32;
 
 impl Schedule {
     pub(crate) fn after_complete(rows: [Reading; 3]) -> Self {
@@ -113,10 +115,19 @@ pub fn run_with<const N: usize, E>(
         if row.size != Size::Pending {
             continue;
         }
+        // The only turn that may yield without consuming an entry is the
+        // initial one. Give that slot its full allowance on the second turn.
+        let quantum = if quantum == rest && row.visited == 0 {
+            128
+        } else {
+            quantum
+        };
         for _ in 0..quantum {
             valid()?;
             let step = advance(index)?;
             match step {
+                Step::Defer if quantum == FIRST_TURN && row.visited == 0 => break,
+                Step::Defer => row.size = Size::Limited,
                 Step::End => {
                     row.size = if row.skipped == 0 {
                         Size::Complete(bytes[index])

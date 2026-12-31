@@ -204,7 +204,12 @@ pub(super) fn run(hosted: bool) {
         drop(session);
         meter.finish(pass, 1);
     }
-    for trial in [Trial::Metadata, Trial::Page, Trial::Refresh(refresh)] {
+    for trial in [
+        Trial::Metadata,
+        Trial::Page,
+        Trial::Cold,
+        Trial::Refresh(refresh),
+    ] {
         compare_start(&root, target, small, trial);
     }
     // A real refresh must account for changes made after the last snapshot.
@@ -265,6 +270,7 @@ pub(super) fn run(hosted: bool) {
 enum Trial {
     Metadata,
     Page,
+    Cold,
     Refresh(Schedule),
 }
 
@@ -288,6 +294,7 @@ fn compare_start(root: &Owned, target: Option<Volume>, small: u128, trial: Trial
             // Change only one factor at a time.
             METADATA_READS.set(0);
             EXTRA_READS.set(matches!(trial, Trial::Metadata) && mode == 0);
+            siblings::LEGACY.set(matches!(trial, Trial::Cold) && mode == 0);
             FULL_PAGE.set(matches!(trial, Trial::Page) && mode == 0);
             MEASURE.set(true);
             let start = Instant::now();
@@ -316,14 +323,8 @@ fn compare_start(root: &Owned, target: Option<Volume>, small: u128, trial: Trial
             assert_eq!(result, Err("scan cancelled"));
             assert!(session.confirmed.iter().all(Option::is_none));
             assert_eq!(PINNED_OPENS.get()[1], 2);
-            assert_eq!(
-                ITEM_OPENS.get(),
-                if matches!(plan, Schedule::Refresh(_)) {
-                    0
-                } else {
-                    32
-                }
-            );
+            let legacy = siblings::LEGACY.take();
+            assert_eq!(ITEM_OPENS.get(), if legacy { 32 } else { 0 });
             if pair != 0 {
                 setup[mode][pair - 1] = initialized;
                 pages[mode][pair - 1] = read;
@@ -341,6 +342,10 @@ fn compare_start(root: &Owned, target: Option<Volume>, small: u128, trial: Trial
         Trial::Page => {
             assert_eq!(old, new);
             ("LAB_PAGE", "compact")
+        }
+        Trial::Cold => {
+            assert_eq!(old, new);
+            ("LAB_COLD", "defer")
         }
         Trial::Refresh(_) => {
             assert_eq!(old, new);

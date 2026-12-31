@@ -281,14 +281,27 @@ impl Branch {
         s: &Session<'_>,
         outline: Option<&mut Builder>,
         directories_only: bool,
+        may_defer: bool,
     ) -> Check<Step> {
         let mut name_buf = [0u16; 255];
         loop {
-            s.check()?;
             let Some(frame) = self.stack.last() else {
                 return Ok(Step::End);
             };
-            if frame.offset == frame.page.0.len() {
+            let refill = frame.offset == frame.page.0.len();
+            // The scheduler already checked the watch on entry. Parsing a
+            // buffered record is local. Check again before any child open.
+            // Discovery does not use the scheduler and keeps its own check.
+            let check = directories_only || refill;
+            #[cfg(test)]
+            let check = check || siblings::LEGACY.get();
+            if check {
+                s.check()?;
+            }
+            if refill {
+                let peek = may_defer && frame.first && self.stack.len() == 1;
+                #[cfg(test)]
+                let peek = peek && !siblings::LEGACY.get();
                 // Keep lookup() off the active cursor. Rewinding an ancestor's
                 // enumerator here would count entries twice.
                 let root = self.stack.len() == 1;
@@ -298,6 +311,12 @@ impl Branch {
                     frame.validate(s.volume)?;
                     self.spare = self.stack.pop().map(|old| old.page);
                     continue;
+                }
+                if peek
+                    && records::fills_turn(&frame.page.0[frame.offset..])
+                        .map_err(|_| "invalid directory record")?
+                {
+                    return Ok(Step::Defer);
                 }
             }
             let frame = self.stack.last_mut().ok_or("lost page")?;
@@ -497,6 +516,8 @@ impl<'a> Session<'a> {
         Ok(s)
     }
     fn check(&self) -> Check<()> {
+        #[cfg(test)]
+        siblings::CHECKS.set(siblings::CHECKS.get() + 1);
         check_budget(self.stop, self.started)?;
         self.watch.check()
     }
@@ -555,7 +576,7 @@ impl<'a> Session<'a> {
                     break 'roots;
                 }
                 remaining -= 1;
-                match branch.advance(&self, None, true)? {
+                match branch.advance(&self, None, true, false)? {
                     Step::End => break,
                     Step::Enter | Step::Skip => {}
                     Step::ChildDenied | Step::Limit => break 'roots,
@@ -603,6 +624,7 @@ impl<'a> Session<'a> {
         let mut previous = None;
         let mut visited = 0u32;
         let mut entered = false;
+        let mut unopened = 3;
         let rows = scan::run_with(
             schedule,
             || self.check(),
@@ -620,6 +642,7 @@ impl<'a> Session<'a> {
                         branch.revalidate(self)?;
                     }
                 } else {
+                    unopened -= 1;
                     #[cfg(test)]
                     if i == 1 {
                         flat::mark("wide_batch");
@@ -644,11 +667,15 @@ impl<'a> Session<'a> {
                     self,
                     outline.as_deref_mut(),
                     false,
+                    unopened > 0 && matches!(schedule, Schedule::ThreeWay | Schedule::Refresh(_)),
                 )?;
                 entered |= matches!(step, Step::Enter);
                 #[cfg(test)]
-                if visited == 0 {
+                if i == 0 && visited == 0 {
                     flat::mark("wide_first");
+                }
+                if matches!(step, Step::Defer) {
+                    return Ok(step);
                 }
                 if matches!(step, Step::End | Step::Limit) {
                     // Closing a wide root can stall the worker. Do it when
@@ -2163,33 +2190,44 @@ mod tests {
 
     #[test]
     fn native_changed_drive_blocks_buffered_children_after_a_pause() {
-        let mut f = Fixture::create("pause");
-        for i in 0..48 {
-            f.write(f.branch(0).join(format!("item-{i:02}")), 4096);
-        }
-        let root = f.handle();
-        let original = mock_volume(12);
-        let _guard = SimulatedDrive::set(Ok(original));
-        let mut delivered = Vec::new();
-        ITEM_OPENS.set(0);
-        let result = cold(&root, Some(original), None, |event| {
-            let Some((i, _)) = event else {
-                delivered.clear();
-                ITEM_OPENS.set(0);
-                return;
-            };
-            delivered.push(i);
-            if i == 1 {
-                // The first empty sibling has been delivered. The first branch
-                // still has 16 unconsumed names in its 16 KiB page.
-                assert_eq!(ITEM_OPENS.get(), 32);
-                volume::SIMULATED.set(Some(Ok(mock_volume(13))));
+        // A short name lets at least 32 entries fit on the first page. Long
+        // names force the regular 32 opens. Also invalidate immediately
+        // before resuming the suspended cursor after both empty siblings.
+        for (label, padding, opened) in [("pause", 0, 0), ("pause-long", 60, 32)] {
+            let mut f = Fixture::create(label);
+            for i in 0..48 {
+                f.write(
+                    f.branch(0)
+                        .join(format!("item-{i:02}{}", "x".repeat(padding))),
+                    4096,
+                );
             }
-        });
-        assert!(matches!(result, Err("drive changed")));
-        assert_eq!(delivered, [1]);
-        assert_eq!(ITEM_OPENS.get(), 32);
-        println!("LAB_FS paused before=32 after=32 published=false");
+            let root = f.handle();
+            let original = mock_volume(12);
+            for last in [1, 2] {
+                let _guard = SimulatedDrive::set(Ok(original));
+                let mut delivered = Vec::new();
+                ITEM_OPENS.set(0);
+                let result = cold(&root, Some(original), None, |event| {
+                    let Some((i, _)) = event else {
+                        delivered.clear();
+                        ITEM_OPENS.set(0);
+                        return;
+                    };
+                    delivered.push(i);
+                    if i == last {
+                        assert_eq!(ITEM_OPENS.get(), opened);
+                        volume::SIMULATED.set(Some(Ok(mock_volume(13))));
+                    }
+                });
+                assert!(matches!(result, Err("drive changed")));
+                assert_eq!(delivered, [1, 2][..last]);
+                assert_eq!(ITEM_OPENS.get(), opened);
+                println!(
+                    "LAB_FS paused before={opened} after={opened} siblings={last} published=false"
+                );
+            }
+        }
     }
 
     #[test]

@@ -559,3 +559,46 @@ fn stale_refresh_hints_cannot_skip_work_or_change_errors() {
         assert_eq!(visited, [129, 130, 1154]);
     }
 }
+
+#[test]
+fn an_unconsumed_page_gives_way_once_and_keeps_its_full_second_turn() {
+    let mut calls = [0; 3];
+    let mut done = Vec::new();
+    let rows = scan::run::<3, ()>(
+        || Ok(()),
+        |slot| {
+            calls[slot] += 1;
+            Ok(match (slot, calls[slot]) {
+                (0 | 1, 1) => Defer,
+                (0 | 1, 129) | (2, 1) => End,
+                _ => Bytes(1),
+            })
+        },
+        |slot, _| done.push(slot),
+    )
+    .unwrap();
+    assert_eq!(done, [2, 1, 0]);
+    assert_eq!(rows.map(|r| r.visited), [127, 127, 0]);
+    assert_eq!(rows.map(|r| r.size), [127, 127, 0].map(Size::Complete));
+}
+
+#[test]
+fn invalid_repeated_deferrals_stop_and_cannot_publish_zero() {
+    let mut calls = [0; 3];
+    let rows = scan::run::<3, ()>(
+        || Ok(()),
+        |slot| {
+            calls[slot] += 1;
+            assert!(calls[slot] <= 2);
+            Ok(if slot == 1 && calls[slot] == 1 {
+                Bytes(42)
+            } else {
+                Defer
+            })
+        },
+        |_, _| {},
+    )
+    .unwrap();
+    assert_eq!(rows.map(|row| row.size), [Size::Limited; 3]);
+    assert_eq!(calls, [2; 3]);
+}

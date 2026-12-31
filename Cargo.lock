@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "folder-meter"
-version = "0.1.0-alpha.26"
+version = "0.1.0-alpha.27"
 dependencies = [
  "windows",
 ]

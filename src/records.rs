@@ -87,6 +87,23 @@ pub fn component(name: &[u16]) -> bool {
         && !name.iter().any(|c| matches!(c, 0 | 47 | 58 | 92))
 }
 
+/// A scheduling hint only. Walk a copy of the slice with the ordinary
+/// decoder. Dot entries do not spend a turn. Never advance the real cursor.
+pub fn fills_turn(mut page: &[u8]) -> Result<bool, InvalidRecord> {
+    let mut buffer = [0; 255];
+    let mut count = 0;
+    while !page.is_empty() {
+        let (_, name) = next(&mut page, &mut buffer)?;
+        if !matches!(name, [46] | [46, 46]) {
+            count += 1;
+            if count == crate::scan::FIRST_TURN {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 pub fn find(mut page: &[u8], name: &[u16]) -> Result<Option<Entry>, InvalidRecord> {
     let mut matched = None;
     let mut buffer = [0; 255];
@@ -123,6 +140,22 @@ mod tests {
         first[NAME] = 66;
         assert_eq!(find(&[first, a].concat(), &[65]), find(&a, &[65]));
         assert!(find(&[first, first, a].concat(), &[66]).is_err());
+    }
+    #[test]
+    fn peek_excludes_dot_entries_and_rejects_bad_offsets() {
+        let mut entries = [record(); 34];
+        for entry in &mut entries[..33] {
+            entry[..4].copy_from_slice(&96u32.to_le_bytes());
+        }
+        entries[0][NAME] = 46;
+        entries[1][NAME] = 46;
+        entries[1][NAME + 2] = 46;
+        entries[1][60] = 4;
+        assert_eq!(fills_turn(entries.as_flattened()), Ok(true));
+        entries[32][..4].fill(0);
+        assert_eq!(fills_turn(entries.as_flattened()), Ok(false));
+        entries[32][0] = 1;
+        assert_eq!(fills_turn(entries.as_flattened()), Err(InvalidRecord));
     }
     #[test]
     fn invalid_offsets_and_lengths() {
