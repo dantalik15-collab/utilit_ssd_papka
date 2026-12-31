@@ -3,6 +3,7 @@ use folder_meter::snapshot::{Folder, Snapshot};
 use folder_meter::{ByteSize, Language, Level, Size, format_bytes, label::Label};
 use folder_meter::{
     binding::NAMES,
+    lab::LabLevel,
     progress::{Job, Preview, Scan, Update},
     scan::Reading,
 };
@@ -133,6 +134,8 @@ impl Notice {
     }
     fn stopped(reason: &str) -> Option<Self> {
         let message = match reason {
+            "lab level mismatch" => "Нет нужного уровня. Проверьте вложенные папки набора.",
+            "incomplete lab level" => "Для перехода на уровень нужен полный снимок.",
             "access denied" => "Нет доступа. Проверьте права на тестовый каталог.",
             "frequent tree changes" => "Частые изменения. Дождитесь окончания записи.",
             "tree membership changed"
@@ -913,7 +916,7 @@ fn reset_view() {
     });
 }
 
-pub fn run(report: Option<Scan>) -> Result<()> {
+pub fn run(report: Option<(Scan, LabLevel)>) -> Result<()> {
     if report.is_some() {
         reset_view();
     }
@@ -957,30 +960,56 @@ pub fn run(report: Option<Scan>) -> Result<()> {
     }
 }
 
-fn message_loop(h: HWND, report: Option<Scan>) -> Result<()> {
+// A preview or incomplete summary describes the root. Never reuse its
+// numbers for identically named children of the requested nested view.
+fn select_start(update: Update, level: LabLevel) -> (Update, Option<usize>) {
+    if level == LabLevel::ROOT {
+        return (update, None);
+    }
+    match update {
+        Update::Ready(snapshot) => match level.resolve(&snapshot) {
+            Ok((parent, _)) => (Update::Ready(snapshot), Some(parent)),
+            Err(reason) => (Update::Stopped(reason), None),
+        },
+        Update::Waiting(mut preview) => {
+            preview.rows.fill(Size::Pending);
+            (Update::Waiting(preview), None)
+        }
+        Update::Summary(_) => (Update::Stopped("incomplete lab level"), None),
+        other => (other, None),
+    }
+}
+
+fn message_loop(h: HWND, report: Option<(Scan, LabLevel)>) -> Result<()> {
     // SAFETY: this thread created h. Workers use only an unnamed event.
     unsafe {
         let mut msg = MSG::default();
-        let mut active = report.map(Active::start).transpose()?;
+        let level = report.map_or(LabLevel::ROOT, |(_, level)| level);
+        let mut active = report.map(|(scan, _)| Active::start(scan)).transpose()?;
         let mut stopped = None;
         loop {
             let was_busy = active.is_some();
             if let Some(work) = &mut active {
                 work.wait()?;
-                match work.job.poll() {
-                    Ok(Update::Idle) => {}
-                    Ok(Update::Waiting(progress)) => {
+                match work.job.poll().map(|u| select_start(u, level)) {
+                    Ok((Update::Idle, _)) => {}
+                    Ok((Update::Waiting(progress), _)) => {
                         PREVIEW.set(progress);
                         let _ = InvalidateRect(Some(h), None, false);
                     }
-                    Ok(Update::Ready(snapshot)) => {
+                    Ok((Update::Ready(snapshot), folder)) => {
                         let next = Report::new(snapshot)
                             .ok_or_else(|| windows::core::Error::from_hresult(E_OUTOFMEMORY))?;
+                        STATE.set(View {
+                            folder,
+                            row: 0,
+                            ..STATE.get()
+                        });
                         REPORT.with_borrow_mut(|r| *r = Some(Rc::new(next)));
                         active = None;
                         let _ = InvalidateRect(Some(h), None, false);
                     }
-                    Ok(update @ (Update::Summary(_) | Update::Stopped(_))) => {
+                    Ok((update @ (Update::Summary(_) | Update::Stopped(_)), _)) => {
                         // A completed worker can be retried manually. A timeout
                         // or broken channel below must instead end this process.
                         reset_view();
@@ -1021,7 +1050,7 @@ fn message_loop(h: HWND, report: Option<Scan>) -> Result<()> {
                     let _ = DestroyWindow(h);
                     return Ok(());
                 }
-                if let Some(scan) = report
+                if let Some((scan, _)) = report
                     && msg.wParam.0 == 116
                     && msg.lParam.0 & (1 << 30) == 0
                     && !was_busy

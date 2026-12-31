@@ -1,6 +1,6 @@
-//! Closed set of synthetic Explorer views. A level is never permission to
-//! read a path. The NTFS adapter does not take paths or levels from the probe.
+//! Fixed lab views. A level selects a view in memory, never a path to scan.
 use crate::binding::{Check, NAMES};
+use crate::snapshot::Snapshot;
 
 pub const LAST_LEVEL: u8 = 20;
 const ROOT: &str = "FolderMeterLab";
@@ -22,6 +22,57 @@ impl LabLevel {
 
     pub fn depth(self) -> u8 {
         self.0
+    }
+
+    /// Only an optional, canonical decimal depth. No paths or trailing flags.
+    pub fn from_args(mut args: impl Iterator<Item = std::ffi::OsString>) -> Option<Self> {
+        let Some(flag) = args.next() else {
+            return Some(Self::ROOT);
+        };
+        if flag != "--depth" {
+            return None;
+        }
+        let number = args.next()?;
+        let digits = number.to_str()?;
+        if !(1..=2).contains(&digits.len())
+            || !digits.bytes().all(|c| c.is_ascii_digit())
+            || (digits.len() == 2 && digits.starts_with('0'))
+            || args.next().is_some()
+        {
+            return None;
+        }
+        Self::new(digits.parse().ok()?).ok()
+    }
+
+    /// Resolve within a single completed snapshot. IDs are local to it.
+    /// Match all three names under each parent, independent of row order.
+    pub fn resolve(self, snapshot: &Snapshot) -> Check<(usize, [usize; 3])> {
+        let folders = snapshot.folders();
+        let mut parent = 0;
+        for depth in 0..=self.0 {
+            let children = folders[parent].children();
+            if children.len() != NAMES.len() {
+                return Err("lab level mismatch");
+            }
+            let mut ids = [None; 3];
+            for &id in children {
+                let slot = NAMES
+                    .iter()
+                    .position(|&n| n == folders[id].name())
+                    .ok_or("lab level mismatch")?;
+                if ids[slot].replace(id).is_some() {
+                    return Err("lab level mismatch");
+                }
+            }
+            let [Some(a), Some(b), Some(c)] = ids else {
+                return Err("lab level mismatch");
+            };
+            if depth == self.0 {
+                return Ok((parent, [a, b, c]));
+            }
+            parent = b;
+        }
+        Err("lab level mismatch")
     }
 
     pub fn title_matches(self, text: &str) -> bool {

@@ -330,7 +330,7 @@ fn native_cancel_while_worker_is_blocked() {
         )
         .unwrap();
         PostMessageW(Some(h), WM_KEYDOWN, WPARAM(27), LPARAM(0)).unwrap();
-        let result = message_loop(h, Some(stalled));
+        let result = message_loop(h, Some((stalled, LabLevel::ROOT)));
 
         result.unwrap();
         assert!(!IsWindow(Some(h)).as_bool());
@@ -460,4 +460,47 @@ fn root_shortcut_restores_sorted_branch_without_sorting_ancestors() {
     assert_eq!(r.current(v).depth(), 1);
     r.input(&mut v, 8);
     assert_eq!(r.child(v, v.row), Some(2));
+}
+
+#[test]
+fn nested_start_never_uses_root_values_or_an_old_folder_id() {
+    let level = LabLevel::new(1).unwrap();
+    let preview = Preview {
+        visited: 256,
+        rows: [Size::Complete(8192); 3],
+        ..Preview::default()
+    };
+    let (Update::Waiting(masked), None) = select_start(Update::Waiting(preview), level) else {
+        panic!("preview");
+    };
+    assert_eq!(masked.rows, [Size::Pending; 3]);
+    assert_eq!(masked.visited, 256);
+    assert!(matches!(
+        select_start(Update::Summary(complete([0; 3])), level),
+        (Update::Stopped("incomplete lab level"), None)
+    ));
+    let missing = Builder::lab().finish(complete([0; 3])).unwrap();
+    assert!(matches!(
+        select_start(Update::Ready(missing), level),
+        (Update::Stopped("lab level mismatch"), None)
+    ));
+    let mut b = Builder::lab();
+    for name in NAMES.into_iter().rev() {
+        b.enter(2, &name.encode_utf16().collect::<Vec<_>>())
+            .unwrap();
+    }
+    let snapshot = b.finish(complete([0; 3])).unwrap();
+    let (Update::Ready(snapshot), folder) = select_start(Update::Ready(snapshot), level) else {
+        panic!("snapshot");
+    };
+    let r = Report::new(snapshot).unwrap();
+    let mut v = View {
+        folder,
+        report: true,
+        ..View::default()
+    };
+    assert_eq!(r.current(v).depth(), 1);
+    assert_eq!(r.current(v).name(), NAMES[1]);
+    r.input(&mut v, 8);
+    assert_eq!((v.folder, v.row), (None, 1));
 }

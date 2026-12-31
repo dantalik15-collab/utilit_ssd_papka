@@ -29,22 +29,7 @@ fn parse(
         "--overlay-dark" => Some(false),
         _ => return None,
     };
-    let level = match args.next() {
-        None => LabLevel::ROOT,
-        Some(flag) if flag == "--depth" => {
-            let number = args.next()?;
-            let digits = number.to_str()?;
-            if !(1..=2).contains(&digits.len())
-                || !digits.bytes().all(|c| c.is_ascii_digit())
-                || (digits.len() == 2 && digits.starts_with('0'))
-                || args.next().is_some()
-            {
-                return None;
-            }
-            LabLevel::new(digits.parse().ok()?).ok()?
-        }
-        _ => return None,
-    };
+    let level = LabLevel::from_args(args)?;
     Some((theme, level))
 }
 

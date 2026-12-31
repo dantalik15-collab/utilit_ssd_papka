@@ -17,6 +17,16 @@ mod volume;
 #[path = "../windows/raster.rs"]
 mod raster;
 
+#[cfg(any(windows, test))]
+fn report_level(
+    mut args: impl Iterator<Item = std::ffi::OsString>,
+) -> Option<folder_meter::lab::LabLevel> {
+    if args.next()? != "--report-d" {
+        return None;
+    }
+    folder_meter::lab::LabLevel::from_args(args)
+}
+
 #[cfg(windows)]
 fn main() -> std::process::ExitCode {
     let flag = |name: &str| {
@@ -38,12 +48,13 @@ fn main() -> std::process::ExitCode {
             }
         };
     }
-    let report = flag("--report-d");
-    if report || flag("--tree-d") {
+    let report = report_level(std::env::args_os().skip(1));
+    if report.is_some() || flag("--tree-d") {
         println!("Тестовый снимок D:\\FolderMeterLab. До завершения данные предварительные.");
-        let result = if report {
+        let result = if let Some(level) = report {
             common::ordinary_user().and_then(|()| {
-                demo::run(Some(ntfs::tree::report)).map_err(|_| "отчёт остановлен или недоступен")
+                demo::run(Some((ntfs::tree::report, level)))
+                    .map_err(|_| "отчёт остановлен или недоступен")
             })
         } else {
             common::with_timeout(ntfs::tree::measure, 15)
@@ -58,7 +69,7 @@ fn main() -> std::process::ExitCode {
     }
     if !flag("--lab-d") {
         eprintln!(
-            "Lab only. Read README.md before using --check-d, --lab-d, --tree-d or --report-d."
+            "Lab only. Read README.md before using --check-d, --lab-d, --tree-d or --report-d [--depth 0..20]."
         );
         return std::process::ExitCode::FAILURE;
     }
@@ -76,4 +87,27 @@ fn main() -> std::process::ExitCode {
 #[cfg(not(windows))]
 fn main() {
     eprintln!("Requires Windows 11 x64.");
+}
+
+#[test]
+fn depth_is_only_a_report_option() {
+    let parse =
+        |s: &str| report_level(s.split_ascii_whitespace().map(Into::into)).map(|l| l.depth());
+    assert_eq!(parse("--report-d"), Some(0));
+    for n in 0..=20 {
+        assert_eq!(parse(&format!("--report-d --depth {n}")), Some(n));
+    }
+    for invalid in [
+        "--tree-d --depth 1",
+        "--check-d --depth 1",
+        "--lab-d --depth 1",
+        "--report-d --depth 21",
+        "--report-d --depth 01",
+        "--report-d --depth -1",
+        "--report-d --depth",
+        "--report-d --depth 1 extra",
+        r"--report-d D:\data",
+    ] {
+        assert_eq!(parse(invalid), None);
+    }
 }

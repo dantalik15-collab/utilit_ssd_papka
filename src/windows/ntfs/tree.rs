@@ -1710,6 +1710,7 @@ mod tests {
         assert!(!temp.try_exists().unwrap());
         verify_levels(&fresh, &allocated);
         verify_levels(&stable, &allocated);
+        super::indicators::verify_nested(&fresh, &allocated);
         println!(
             "LAB_LEVELS views={} bars={} cleanup=ok",
             allocated.len(),

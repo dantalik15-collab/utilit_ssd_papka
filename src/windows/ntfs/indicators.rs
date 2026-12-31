@@ -2,7 +2,9 @@
 use super::{tests::Fixture, *};
 use folder_meter::{
     binding::{Bounds, Header, Layout, Row, RuntimeId, Shell, SizeCell, Trial},
-    overlay::Frame as ViewFrame,
+    lab::LabLevel,
+    overlay::{Frame as ViewFrame, Plan},
+    snapshot::Snapshot,
 };
 use std::{fs, io::Write};
 
@@ -69,6 +71,89 @@ fn layout(order: [usize; 3]) -> (Shell, Layout) {
     )
 }
 
+const ORDERS: [[usize; 3]; 6] = [
+    [0, 1, 2],
+    [0, 2, 1],
+    [1, 0, 2],
+    [1, 2, 0],
+    [2, 0, 1],
+    [2, 1, 0],
+];
+
+fn test_frame(level: LabLevel, order: [usize; 3]) -> (ViewFrame, Trial) {
+    let (mut shell, ui) = layout(order);
+    shell.level = level;
+    let mut trial = Trial::default();
+    let cells = trial
+        .accept(shell.clone(), &shell, ui.clone(), &ui, Duration::ZERO)
+        .unwrap();
+    (
+        ViewFrame {
+            level,
+            window: 1,
+            pid: 1,
+            born: 1,
+            view: shell.view,
+            rect: shell.bounds,
+            viewport: shell.bounds,
+            dpi: 96,
+            cells,
+        },
+        trial,
+    )
+}
+
+fn check_pixels(pixels: &[u32], p: Plan, order: [usize; 3], light: bool, widths: [usize; 3]) {
+    let (fill, track) = if light {
+        (0xff993f55, 0xfff0dfe3)
+    } else {
+        (0xffce7485, 0xff49343b)
+    };
+    assert_eq!(p.track, 112);
+    for (row, slot) in order.into_iter().enumerate() {
+        let start = (40 * row + 20) * p.width as usize + p.padding as usize;
+        for x in 3..109 {
+            assert_eq!(
+                pixels[start + x],
+                if x < widths[slot] { fill } else { track }
+            );
+        }
+    }
+}
+
+// Historical snapshot only. Use independent handle allocations for expected
+// pixels and the selected snapshot children for input to the rasterizer.
+pub(super) fn verify_nested(snapshot: &Snapshot, allocated: &[u128]) {
+    let mut rendered = 0;
+    for (depth, &local) in allocated.iter().enumerate() {
+        let level = LabLevel::new(depth as u8).unwrap();
+        let (_, children) = level.resolve(snapshot).unwrap();
+        let sizes = children.map(|id| snapshot.folders()[id].total());
+        let below = allocated[depth + 1..].iter().sum::<u128>();
+        let expected = [0, below, local];
+        assert_eq!(sizes, expected);
+        let total = local + below;
+        let widths = expected.map(|n| ((112 * n + total / 2) / total) as usize);
+        for order in ORDERS {
+            let (frame, _) = test_frame(level, order);
+            for light in [false, true] {
+                crate::raster::paint(&frame, light, sizes, |_, plan, pixels| {
+                    check_pixels(pixels, plan, order, light, widths);
+                    Ok(())
+                })
+                .unwrap();
+                rendered += 1;
+            }
+        }
+    }
+    assert_eq!(rendered, allocated.len() * 12);
+    println!(
+        "LAB_NESTED levels={} frames={rendered} rows={}",
+        allocated.len(),
+        rendered * 3
+    );
+}
+
 /// Never start another traversal to fill an invalid or partial result.
 fn paint_live(
     s: &mut Session<'_>,
@@ -131,14 +216,6 @@ fn measured_bars_follow_identity_and_stop_after_mutation_or_cancel() {
     let root = f.handle();
     let stop = AtomicBool::new(false);
     let mut last = None;
-    let orders = [
-        [0, 1, 2],
-        [0, 2, 1],
-        [1, 0, 2],
-        [1, 2, 0],
-        [2, 0, 1],
-        [2, 1, 0],
-    ];
     let (mut session, rows) = cold_with(
         &root,
         None,
@@ -157,40 +234,11 @@ fn measured_bars_follow_identity_and_stop_after_mutation_or_cancel() {
             Size::Complete(0)
         ]
     );
-    for order in orders {
-        let (shell, ui) = layout(order);
-        let mut trial = Trial::default();
-        let cells = trial
-            .accept(shell.clone(), &shell, ui.clone(), &ui, Duration::ZERO)
-            .unwrap();
-        let frame = ViewFrame {
-            level: folder_meter::lab::LabLevel::ROOT,
-            window: 1,
-            pid: 1,
-            born: 1,
-            view: shell.view,
-            rect: shell.bounds,
-            viewport: shell.bounds,
-            dpi: 96,
-            cells,
-        };
+    for order in ORDERS {
+        let (frame, mut trial) = test_frame(LabLevel::ROOT, order);
         for light in [false, true] {
             paint_live(&mut session, &frame, light, |pixels, p| {
-                let (fill, track) = if light {
-                    (0xff993f55, 0xfff0dfe3)
-                } else {
-                    (0xffce7485, 0xff49343b)
-                };
-                assert_eq!(p.track, 112);
-                for (row, slot) in order.into_iter().enumerate() {
-                    let start = (40 * row + 20) * p.width as usize + p.padding as usize;
-                    for x in 3..109 {
-                        assert_eq!(
-                            pixels[start + x],
-                            if x < [28, 84, 0][slot] { fill } else { track }
-                        );
-                    }
-                }
+                check_pixels(pixels, p, order, light, [28, 84, 0]);
             })
             .unwrap();
         }
