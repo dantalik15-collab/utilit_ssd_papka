@@ -31,6 +31,27 @@ pub(super) struct Watch {
 
 impl Watch {
     pub fn start(root: &Owned) -> Check<Self> {
+        let filters = FILE_NOTIFY_CHANGE_FILE_NAME
+            | FILE_NOTIFY_CHANGE_DIR_NAME
+            | FILE_NOTIFY_CHANGE_SIZE
+            | FILE_NOTIFY_CHANGE_ATTRIBUTES
+            | FILE_NOTIFY_CHANGE_LAST_WRITE
+            | FILE_NOTIFY_CHANGE_SECURITY;
+        Self::arm(root, filters)
+    }
+
+    // Only while discarding a failed scan. No results can be produced under
+    // this guard. Stop discovery on membership or security changes.
+    pub(super) fn for_discovery(root: &Owned) -> Check<Self> {
+        Self::arm(
+            root,
+            FILE_NOTIFY_CHANGE_FILE_NAME
+                | FILE_NOTIFY_CHANGE_DIR_NAME
+                | FILE_NOTIFY_CHANGE_SECURITY,
+        )
+    }
+
+    fn arm(root: &Owned, filters: FILE_NOTIFY_CHANGE) -> Check<Self> {
         let directory = reopen(root, true)?;
         // SAFETY: private manual-reset event. No inheritance or shared name.
         let event =
@@ -42,12 +63,6 @@ impl Watch {
             },
             data: [0; 4096],
         }));
-        let filters = FILE_NOTIFY_CHANGE_FILE_NAME
-            | FILE_NOTIFY_CHANGE_DIR_NAME
-            | FILE_NOTIFY_CHANGE_SIZE
-            | FILE_NOTIFY_CHANGE_ATTRIBUTES
-            | FILE_NOTIFY_CHANGE_LAST_WRITE
-            | FILE_NOTIFY_CHANGE_SECURITY;
         // SAFETY: the OS owns access to the aligned, stable buffer and OVERLAPPED
         // until completion. Neither is borrowed or moved while I/O is pending.
         unsafe {

@@ -63,7 +63,7 @@ pub(super) fn run(hosted: bool) {
     // SAFETY: change the isolated test thread only for the two scans.
     unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN).unwrap() };
     for pass in ["flat_first", "flat_changed"] {
-        TRACE.set(Some(Vec::with_capacity(27)));
+        TRACE.set(Some(Vec::with_capacity(42)));
         let meter = resources::Meter::start();
         let mut outline = Builder::lab();
         let mut small_us = None;
@@ -117,6 +117,11 @@ pub(super) fn run(hosted: bool) {
             last.iter().map(|e| e.0).collect::<Vec<_>>(),
             [
                 "session",
+                "volume",
+                "lab",
+                "anchors",
+                "watch",
+                "confirm",
                 "roots",
                 "wide_open",
                 "wide_first",

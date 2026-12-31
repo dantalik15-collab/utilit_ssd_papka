@@ -150,51 +150,6 @@ fn confirm_roots(parent: &Owned, vol: u64, anchors: &[Entry; 3]) -> Check<()> {
     Ok(())
 }
 
-// Some newly populated NTFS directories notify on the first handle close.
-// On the middle attempt only, group a short burst of such closes. Keep the
-// original watch armed and release everything BEFORE accepting the scan.
-// Never pool a file, an enumeration buffer, or an active directory cursor.
-struct CloseBatch {
-    enabled: bool,
-    since: Option<Instant>,
-    handles: Vec<Owned>,
-}
-
-impl CloseBatch {
-    const LIMIT: usize = 128;
-    const WINDOW: Duration = Duration::from_millis(75);
-
-    fn new(enabled: bool) -> Self {
-        Self {
-            enabled,
-            since: None,
-            handles: Vec::new(),
-        }
-    }
-
-    fn defer(&mut self, directory: Owned) {
-        if self.enabled {
-            self.since.get_or_insert_with(Instant::now);
-            self.handles.push(directory);
-            if self.handles.len() == Self::LIMIT {
-                self.release();
-            }
-        }
-    }
-
-    fn expire(&mut self) {
-        if self.since.is_some_and(|t| t.elapsed() >= Self::WINDOW) {
-            self.release();
-        }
-    }
-
-    fn release(&mut self) {
-        self.enabled = false;
-        self.since = None;
-        self.handles.clear();
-    }
-}
-
 struct Branch {
     stack: Vec<Frame>,
     // Only the buffer is reused, never the handle, name or cursor.
@@ -248,11 +203,10 @@ impl Branch {
         &mut self,
         s: &Session<'_>,
         outline: Option<&mut Builder>,
-        closes: &mut CloseBatch,
+        directories_only: bool,
     ) -> Check<Step> {
         let mut name_buf = [0u16; 255];
         loop {
-            closes.expire();
             s.check()?;
             let Some(frame) = self.stack.last() else {
                 return Ok(Step::End);
@@ -264,11 +218,7 @@ impl Branch {
                 let frame = self.stack.last_mut().ok_or("lost cursor")?;
                 if !frame.refill()? {
                     frame.validate(s.volume)?;
-                    let old = self.stack.pop().ok_or("lost cursor")?;
-                    self.spare = Some(old.page);
-                    if !self.stack.is_empty() {
-                        closes.defer(old.handle);
-                    }
+                    self.spare = self.stack.pop().map(|old| old.page);
                     continue;
                 }
             }
@@ -291,7 +241,7 @@ impl Branch {
             if entry.allocated < 0 || entry.logical < 0 || entry.id == [0; 16] {
                 return Err("invalid metadata");
             }
-            if !entry.allowed(directory) {
+            if (directories_only && !directory) || !entry.allowed(directory) {
                 return Ok(Step::Skip);
             }
             if directory {
@@ -329,7 +279,6 @@ impl Branch {
                 };
                 self.stack
                     .push(Frame::new(listing, entry, node, self.spare.take()));
-                closes.defer(h);
                 return Ok(Step::Enter);
             }
             let stat = info!(h, FileStandardInfo, FILE_STANDARD_INFO);
@@ -376,6 +325,7 @@ struct Session<'a> {
     started: Instant,
     target: Option<Volume>,
     cache: Option<Cache<3>>,
+    entered_directory: bool,
 }
 impl<'a> Session<'a> {
     fn start(root: &'a Owned, target: Option<Volume>, stop: &'a AtomicBool) -> Check<Self> {
@@ -403,6 +353,8 @@ impl<'a> Session<'a> {
         if let Some(expected) = target {
             volume::verify(expected)?;
         }
+        #[cfg(test)]
+        flat::mark("volume");
         let id = identify(root, true)?;
         let volume = id.VolumeSerialNumber;
         if pinned.is_some_and(|p| p.volume != volume || p.root != id.FileId.Identifier) {
@@ -417,14 +369,22 @@ impl<'a> Session<'a> {
         let lab = observe(&meta, lab, volume, true)?;
         verify(root, &meta, LAB, true, volume, lab)?;
         let folder = for_listing(&meta)?;
+        #[cfg(test)]
+        flat::mark("lab");
         let anchor = |slot| {
             checkpoint()?;
             discover(&folder, slot, volume, pinned.map(|p| p.branches[slot]))
         };
         let anchors = [anchor(0)?, anchor(1)?, anchor(2)?];
+        #[cfg(test)]
+        flat::mark("anchors");
         checkpoint()?;
         let watch = Watch::start(&meta)?;
+        #[cfg(test)]
+        flat::mark("watch");
         confirm_roots(&folder, volume, &anchors)?;
+        #[cfg(test)]
+        flat::mark("confirm");
         let s = Self {
             stop,
             root,
@@ -437,6 +397,7 @@ impl<'a> Session<'a> {
             started,
             target,
             cache: Some(Cache::default()),
+            entered_directory: false,
         };
         s.boundary()?;
         #[cfg(test)]
@@ -460,13 +421,7 @@ impl<'a> Session<'a> {
     }
     #[cfg(test)]
     fn read(&mut self, ready: impl FnMut(usize, Reading)) -> Check<([Reading; 3], bool)> {
-        self.read_into(
-            Schedule::default(),
-            ready,
-            None,
-            &mut |_| {},
-            CloseBatch::new(false),
-        )
+        self.read_into(Schedule::default(), ready, None, &mut |_| {})
     }
     /// A renderer must never start a fresh traversal to replace a lost hit.
     /// Any failed validation consumes this session's cache permanently.
@@ -485,13 +440,47 @@ impl<'a> Session<'a> {
         self.cache = Some(cache);
         Ok(hit)
     }
+    // Consume a failed session. No rows, cache entries, paths, or handles
+    // survive. Only a new, fully watched session can measure anything.
+    fn prepare_retry(mut self, pause: Instant) -> Check<()> {
+        self.cache = None;
+        self.watch = Watch::for_discovery(&self.folder)?;
+        self.boundary()?;
+        confirm_roots(&self.folder, self.volume, &self.anchors)?;
+        let mut remaining = 256;
+        'roots: for (i, &entry) in self.anchors.iter().enumerate() {
+            self.boundary()?;
+            if pause.elapsed() >= Duration::from_millis(100) {
+                break;
+            }
+            let mut branch = Branch::start(&self.folder, i, self.volume, entry)?;
+            loop {
+                if remaining == 0 || pause.elapsed() >= Duration::from_millis(100) {
+                    break 'roots;
+                }
+                remaining -= 1;
+                match branch.advance(&self, None, true)? {
+                    Step::End => break,
+                    Step::Enter | Step::Skip => {}
+                    Step::ChildDenied | Step::Limit => break 'roots,
+                    _ => return Err("unexpected discovery step"),
+                }
+            }
+        }
+        #[cfg(test)]
+        println!(
+            "LAB_REFRESH steps={} us={}",
+            256 - remaining,
+            pause.elapsed().as_micros()
+        );
+        self.boundary()
+    }
     fn read_into(
         &mut self,
         schedule: Schedule,
         ready: impl FnMut(usize, Reading),
         mut outline: Option<&mut Builder>,
         progress: &mut dyn FnMut(u32),
-        mut closes: CloseBatch,
     ) -> Check<([Reading; 3], bool)> {
         if let Some(rows) = self.cached()? {
             return Ok((rows, true));
@@ -501,6 +490,7 @@ impl<'a> Session<'a> {
         let mut branches: [Option<Branch>; 3] = [None, None, None];
         let mut previous = None;
         let mut visited = 0u32;
+        let mut entered = false;
         let rows = scan::run_with(
             schedule,
             || self.check(),
@@ -542,8 +532,9 @@ impl<'a> Session<'a> {
                 let step = branches[i].as_mut().ok_or("branch")?.advance(
                     self,
                     outline.as_deref_mut(),
-                    &mut closes,
+                    false,
                 )?;
+                entered |= matches!(step, Step::Enter);
                 #[cfg(test)]
                 if visited == 0 {
                     flat::mark("wide_first");
@@ -561,8 +552,9 @@ impl<'a> Session<'a> {
                 Ok(step)
             },
             ready,
-        )?;
-        drop(closes);
+        );
+        self.entered_directory = entered;
+        let rows = rows?;
         self.check()?;
         confirm_roots(&self.folder, self.volume, &self.anchors)?;
         self.boundary()?;
@@ -614,7 +606,6 @@ fn cold_with<'a>(
             |slot, row| emit(Some((slot, row))),
             outline.as_deref_mut(),
             progress,
-            CloseBatch::new(pass == 2),
         ) {
             Ok((rows, false)) => return Ok((session, rows)),
             Ok((_, true)) => return Err("unexpected cache hit"),
@@ -624,8 +615,12 @@ fn cold_with<'a>(
                     *b = Builder::lab();
                 }
                 emit(None);
-                drop(session);
                 let pause = Instant::now();
+                if pass == 1 && session.entered_directory {
+                    session.prepare_retry(pause)?;
+                } else {
+                    drop(session);
+                }
                 while let Some(left) = Duration::from_millis(150).checked_sub(pause.elapsed()) {
                     check_budget(stop, start)?;
                     std::thread::sleep(left.min(Duration::from_millis(15)));
@@ -1396,42 +1391,28 @@ mod tests {
     }
 
     #[test]
-    fn native_deferred_directory_closes_are_bounded_and_do_not_hide_changes() {
-        let mut f = Fixture::create("batch");
-        let path = f.branch(0).join("active.bin");
-        f.write(path.clone(), 4096);
+    fn native_retry_discovery_skips_files_and_rejects_replaced_roots() {
+        let mut f = Fixture::create("directoryonly");
+        let dir = f.dir(&f.branch(0), "nested");
+        let bytes = f.write(dir.join("item-control.bin"), 8192);
         let root = f.handle();
         let session = Session::start(&root, None, &UNINTERRUPTED).unwrap();
-        let next = || for_listing(&session.folder).unwrap();
-        let mut immediate = CloseBatch::new(false);
-        immediate.defer(next());
-        assert_eq!(immediate.handles.capacity(), 0);
-        let mut full = CloseBatch::new(true);
-        for i in 1..CloseBatch::LIMIT {
-            full.defer(next());
-            assert_eq!(full.handles.len(), i);
-        }
-        full.defer(next());
-        assert!(full.handles.is_empty());
-        full.defer(next());
-        assert!(full.handles.is_empty());
-        let mut timed = CloseBatch::new(true);
-        timed.defer(next());
-        timed.since = Some(Instant::now() - CloseBatch::WINDOW);
-        timed.expire();
-        assert!(!timed.enabled && timed.handles.is_empty());
-        let mut live = CloseBatch::new(true);
-        live.defer(next());
-        let mut writer = OpenOptions::new().append(true).open(path).unwrap();
-        writer.write_all(&[1; 4096]).unwrap();
-        drop(writer);
-        assert_eq!(session.watch.wait(2000), Err(super::super::watch::CHANGED));
-        drop(live);
-        assert_eq!(session.boundary(), Err(super::super::watch::CHANGED));
-        println!(
-            "LAB_HOLD cap={} expired=true changed=true",
-            CloseBatch::LIMIT
-        );
+        ITEM_OPENS.set(0);
+        session.prepare_retry(Instant::now()).unwrap();
+        assert_eq!(ITEM_OPENS.get(), 0);
+        let (session, rows) = cold(&root, None, None, |_| {}).unwrap();
+        assert_eq!(rows[0].size, Size::Complete(bytes));
+        assert!(ITEM_OPENS.get() > 0);
+        let saved = f.root.join("saved");
+        fs::rename(f.branch(0), &saved).unwrap();
+        fs::create_dir(f.branch(0)).unwrap();
+        ITEM_OPENS.set(0);
+        let result = session.prepare_retry(Instant::now());
+        fs::remove_dir(f.branch(0)).unwrap();
+        fs::rename(saved, f.branch(0)).unwrap();
+        assert!(result.is_err());
+        assert_eq!(ITEM_OPENS.get(), 0);
+        println!("LAB_REFRESH file_opens=0 replaced=rejected");
     }
 
     #[test]
