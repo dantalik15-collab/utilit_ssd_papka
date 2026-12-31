@@ -63,7 +63,7 @@ pub(super) fn run(hosted: bool) {
     // SAFETY: change the isolated test thread only for the two scans.
     unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN).unwrap() };
     for pass in ["flat_first", "flat_changed"] {
-        TRACE.set(Some(Vec::with_capacity(24)));
+        TRACE.set(Some(Vec::with_capacity(27)));
         let meter = resources::Meter::start();
         let mut outline = Builder::lab();
         let mut small_us = None;
@@ -94,13 +94,24 @@ pub(super) fn run(hosted: bool) {
                 Size::Complete(0)
             ]
         );
-        let start = Instant::now();
+        let start = mark("cache_start").unwrap();
         assert_eq!(
             session.read(|_, _| panic!("revisited tree")).unwrap(),
             (rows, true)
         );
-        let cache_us = start.elapsed().as_micros();
+        let end = mark("cache_return").unwrap();
+        let cache_us = end.duration_since(start).as_micros();
         let events = TRACE.take().unwrap();
+        let (events, warm) = events.split_at(events.len() - 4);
+        assert_eq!(
+            warm.iter().map(|e| e.0).collect::<Vec<_>>(),
+            ["cache_start", "cache_lookup", "cache_roots", "cache_return"]
+        );
+        for pair in warm.windows(2) {
+            let (stage, end) = pair[1];
+            let us = end.duration_since(pair[0].1).as_micros();
+            println!("LAB_CACHE {pass} stage={stage} elapsed_us={us}");
+        }
         let last = events.rsplit(|e| e.0 == "reset").next().unwrap();
         assert_eq!(
             last.iter().map(|e| e.0).collect::<Vec<_>>(),
@@ -116,7 +127,7 @@ pub(super) fn run(hosted: bool) {
         );
         let mut previous = meter.start;
         let mut attempt = 1;
-        for (stage, end) in events {
+        for &(stage, end) in events {
             let us = end.duration_since(previous).as_micros();
             println!("LAB_PHASE {pass} attempt={attempt} stage={stage} elapsed_us={us}");
             previous = end;

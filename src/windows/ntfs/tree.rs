@@ -412,7 +412,11 @@ impl<'a> Session<'a> {
         self.boundary()?;
         let hit = cache.get(self.started.elapsed(), true);
         if hit.is_some() {
+            #[cfg(test)]
+            flat::mark("cache_lookup");
             confirm_roots(&self.folder, self.volume, &self.anchors)?;
+            #[cfg(test)]
+            flat::mark("cache_roots");
             self.boundary()?;
         }
         self.cache = Some(cache);
@@ -1341,16 +1345,48 @@ mod tests {
             assert!(size > 0);
             allocated.push(size);
         }
-        let snapshot = {
+        let scan_levels = |fresh: bool| {
             let root = f.handle();
             let mut builder = Builder::lab();
-            let (_session, rows) = cold(&root, None, Some(&mut builder), |_| {}).unwrap();
-            builder.finish(rows).unwrap()
+            let mut resets = 0;
+            let result = cold(&root, None, Some(&mut builder), |event| {
+                resets += usize::from(event.is_none());
+            });
+            match result {
+                Ok((_session, rows)) => {
+                    println!("LAB_DEPTH fresh={fresh} resets={resets} snapshot=true");
+                    Some(builder.finish(rows).unwrap())
+                }
+                Err("frequent tree changes") if fresh => {
+                    assert_eq!(resets + 1, folder_meter::progress::ATTEMPTS);
+                    println!("LAB_DEPTH fresh=true resets={resets} snapshot=false");
+                    None
+                }
+                Err(reason) => panic!("depth scan failed: {reason}"),
+            }
         };
+        // The first enumeration of a newly built tree can signal changes.
+        // Keep this observation separate from the mandatory stable scan.
+        let fresh = scan_levels(true);
+        for dir in f.dirs.iter().rev() {
+            drop(fs::read_dir(dir).unwrap());
+        }
+        let stable = scan_levels(false).unwrap();
         let temp = f.root.clone();
         drop(f);
         assert!(!temp.try_exists().unwrap());
+        if let Some(snapshot) = fresh {
+            verify_levels(&snapshot, &allocated);
+        }
+        verify_levels(&stable, &allocated);
+        println!(
+            "LAB_LEVELS views={} bars={} cleanup=ok",
+            allocated.len(),
+            stable.folders().len() - 1
+        );
+    }
 
+    fn verify_levels(snapshot: &folder_meter::snapshot::Snapshot, allocated: &[u128]) {
         let folders = snapshot.folders();
         assert_eq!(folders.len(), 1 + 3 * allocated.len());
         let mut parent = 0;
@@ -1382,11 +1418,6 @@ mod tests {
             parent = next.unwrap();
         }
         assert!(folders[parent].children().is_empty());
-        println!(
-            "LAB_LEVELS views={} bars={} cleanup=ok",
-            allocated.len(),
-            folders.len() - 1
-        );
     }
 
     #[test]
