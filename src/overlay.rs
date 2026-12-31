@@ -91,24 +91,27 @@ pub fn renew(
     Ok(())
 }
 
+/// Stop waiting before the hard geometry expiry. The remaining 60 ms
+/// cover timer rounding, delayed dispatch, destruction and composition.
+pub const CLOSE_AFTER: Duration = MAX_AGE.saturating_sub(Duration::from_millis(60));
+
 /// Measured request-to-delivery time includes the message-loop wakeup.
 /// Preserve room for another response and scheduling jitter. Never use
 /// this estimate to extend the hard expiry or queue overlapping work.
 pub fn refresh_after(cost: Duration) -> Duration {
-    MAX_AGE
+    CLOSE_AFTER
         .saturating_sub(cost)
         .saturating_sub(Duration::from_millis(65))
-        .clamp(Duration::from_millis(250), Duration::from_millis(410))
+        .clamp(Duration::from_millis(250), Duration::from_millis(350))
 }
 
 /// Budget for the one-shot Windows overlay, in whole milliseconds. Zero
 /// means the trial is over, never a request to poll. Leave time to tear down
 /// the popup even if the kernel rounds the timeout to the next clock tick.
 pub fn next_wait(now: Duration, last: Duration, refresh: Option<Duration>) -> Check<u32> {
-    const RESERVE: Duration = Duration::from_millis(20);
     const TRIAL: Duration = Duration::from_secs(6);
     let age = now.checked_sub(last).ok_or("invalid capture time")?;
-    let left = (MAX_AGE - RESERVE).saturating_sub(age).as_millis();
+    let left = CLOSE_AFTER.saturating_sub(age).as_millis();
     if left == 0 {
         return Err("geometry expired");
     }

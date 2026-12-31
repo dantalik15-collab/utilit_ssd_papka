@@ -121,8 +121,9 @@ fn refresh_adapts_to_delay_without_extending_expiry() {
     let f = frame();
     for delay in [0, 25, 100, 160, 490, 510, 600] {
         let interval = refresh_after(ms(delay));
-        assert!((ms(250)..=ms(410)).contains(&interval));
-        // Worst case 25ms before sending and another 25ms to see the reply.
+        assert!((ms(250)..=ms(350)).contains(&interval));
+        // The binding check alone still enforces the 500 ms hard limit.
+        // A visible popup additionally checks next_wait before accepting a reply.
         let sent = interval + ms(25);
         let received = sent + ms(delay + 25);
         assert_eq!(
@@ -171,9 +172,9 @@ fn no_confirmation_preserves_time_to_destroy_the_layer() {
             wakes += 1;
             now += ms(u64::from(wait));
         }
-        assert_eq!(wakes, 20);
-        assert_eq!(now - start, ms(480));
-        for delayed in [480, 490, 500, 510, 600] {
+        assert_eq!(wakes, 18);
+        assert_eq!(now - start, ms(440));
+        for delayed in [440, 441, 480, 490, 500, 510, 600] {
             assert!(next_wait(start + ms(delayed), start, None).is_err());
         }
     }
@@ -187,11 +188,11 @@ fn wait_is_bounded_by_trial_expiry_and_next_capture() {
         next_wait(ms(300), ms(310), None),
         Err("invalid capture time")
     );
-    assert_eq!(next_wait(ms(400), ms(0), Some(ms(410))), Ok(10));
+    assert_eq!(next_wait(ms(340), ms(0), Some(ms(350))), Ok(10));
     assert_eq!(next_wait(ms(400), ms(0), None), Ok(25));
-    assert_eq!(next_wait(ms(410), ms(0), Some(ms(410))), Ok(1));
-    assert_eq!(next_wait(ms(479), ms(0), None), Ok(1));
-    assert!(next_wait(Duration::from_micros(479_001), ms(0), None).is_err());
+    assert_eq!(next_wait(ms(350), ms(0), Some(ms(350))), Ok(1));
+    assert_eq!(next_wait(ms(439), ms(0), None), Ok(1));
+    assert!(next_wait(Duration::from_micros(439_001), ms(0), None).is_err());
     assert_eq!(next_wait(ms(5994), ms(5700), None), Ok(6));
     assert_eq!(next_wait(ms(6000), ms(5700), None), Ok(0));
     assert_eq!(next_wait(Duration::MAX, Duration::MAX, None), Ok(0));
@@ -215,5 +216,47 @@ fn scheduling_allows_normal_confirmation_but_not_a_stalled_provider() {
         let valid = next_wait(delivered, Duration::ZERO, None).is_ok()
             && renew(&f, &f, Duration::ZERO, now, delivered).is_ok();
         assert_eq!(valid, delay <= 160);
+    }
+}
+
+#[test]
+fn confirmation_late_for_display_cannot_restart_the_visible_trial() {
+    use folder_meter::binding::MAX_AGE;
+    use folder_meter::overlay::{CLOSE_AFTER, next_wait, refresh_after};
+    let ms = Duration::from_millis;
+    assert_eq!(MAX_AGE - CLOSE_AFTER, ms(60));
+    let f = frame();
+    // Try several renewals with different absolute start times. A matching
+    // response can pass the hard binding check but be too late for display.
+    for last in [ms(0), ms(350), ms(1750), ms(5100)] {
+        let start = last + refresh_after(ms(10));
+        assert_eq!(start - last, ms(350));
+        for age in 350..=520 {
+            let at = last + ms(age);
+            let accepted = next_wait(at, last, None).is_ok_and(|wait| wait > 0)
+                && renew(&f, &f, last, start, at).is_ok();
+            assert_eq!(accepted, age < 440);
+        }
+    }
+}
+
+#[test]
+fn expiry_keeps_room_for_late_wakeups_without_spinning() {
+    use folder_meter::{
+        binding::MAX_AGE,
+        overlay::{CLOSE_AFTER, next_wait},
+    };
+    let ms = Duration::from_millis;
+    for jitter in 0..=50 {
+        let mut now = ms(0);
+        let mut polls = 0;
+        while let Ok(wait) = next_wait(now, ms(0), None) {
+            assert!((1..=25).contains(&wait));
+            polls += 1;
+            now += ms(u64::from(wait) + jitter);
+        }
+        assert!(polls <= 18);
+        assert!(now >= CLOSE_AFTER && now <= CLOSE_AFTER + ms(jitter));
+        assert!(now + ms(9) < MAX_AGE);
     }
 }

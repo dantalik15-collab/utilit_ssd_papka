@@ -7,7 +7,7 @@ use crate::{
 use folder_meter::{
     binding::{Bounds, MAX_AGE},
     lab::LabLevel,
-    overlay::{Frame, next_wait, refresh_after, renew},
+    overlay::{CLOSE_AFTER, Frame, next_wait, refresh_after, renew},
 };
 use std::{
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
@@ -54,15 +54,20 @@ unsafe extern "system" fn procedure(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> 
     unsafe { DefWindowProcW(h, msg, w, l) }
 }
 
+#[derive(Clone, Copy)]
+struct Closed {
+    age: Duration,
+    destroy: Duration,
+}
+
 struct Layer<'a> {
     hwnd: HWND,
     confirmed_start: Instant,
-    closed_age: &'a mut Option<Duration>,
+    closed: &'a mut Option<Closed>,
 }
 impl<'a> Layer<'a> {
-    fn new(confirmed_start: Instant, closed_age: &'a mut Option<Duration>) -> Check<Self> {
-        // SAFETY: called once on the message thread. This unowned popup
-        // belongs only to our process. It starts hidden, without TOPMOST.
+    fn register() -> Check<HINSTANCE> {
+        // SAFETY: register once on the message thread in this process.
         unsafe {
             let instance = HINSTANCE(GetModuleHandleW(None).map_err(|_| "module")?.0);
             let class = WNDCLASSW {
@@ -74,9 +79,21 @@ impl<'a> Layer<'a> {
             if RegisterClassW(&class) == 0 {
                 return Err("class");
             }
+            Ok(instance)
+        }
+    }
+
+    fn new(
+        instance: HINSTANCE,
+        confirmed_start: Instant,
+        closed: &'a mut Option<Closed>,
+    ) -> Check<Self> {
+        // SAFETY: private registered class on the same thread. This unowned
+        // popup starts hidden, without TOPMOST.
+        unsafe {
             CreateWindowExW(
                 STYLES,
-                class.lpszClassName,
+                w!("FolderMeterLabLayer"),
                 w!("FolderMeter Lab"),
                 WS_POPUP,
                 0,
@@ -91,7 +108,7 @@ impl<'a> Layer<'a> {
             .map(|hwnd| Self {
                 hwnd,
                 confirmed_start,
-                closed_age,
+                closed,
             })
             .map_err(|_| "layer")
         }
@@ -101,8 +118,13 @@ impl Drop for Layer<'_> {
     fn drop(&mut self) {
         // SAFETY: same thread that created the private popup.
         unsafe {
+            let start = Instant::now();
             if DestroyWindow(self.hwnd).is_ok() {
-                *self.closed_age = Some(self.confirmed_start.elapsed());
+                let end = Instant::now();
+                *self.closed = Some(Closed {
+                    age: end.duration_since(self.confirmed_start),
+                    destroy: end.duration_since(start),
+                });
             }
         }
     }
@@ -279,7 +301,7 @@ fn wait_for_activity(process: &common::Owned, ready: &OwnedHandle, wait: u32) ->
     }
 }
 
-fn pump() -> Check<()> {
+fn pump(confirmed: Instant) -> Check<()> {
     if STALE.load(Ordering::Acquire) {
         return Err("view invalidated");
     }
@@ -288,9 +310,17 @@ fn pump() -> Check<()> {
     unsafe {
         let mut msg = MSG::default();
         for _ in 0..32 {
+            // PeekMessage can itself dispatch sent messages. Recheck before
+            // dispatching a queued one, even when the backlog is short.
+            if confirmed.elapsed() >= CLOSE_AFTER {
+                return Err("geometry expired");
+            }
             let ready = PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool();
             if STALE.load(Ordering::Relaxed) || (ready && msg.message == WM_QUIT) {
                 return Err("view invalidated");
+            }
+            if confirmed.elapsed() >= CLOSE_AFTER {
+                return Err("geometry expired");
             }
             if !ready {
                 return Ok(());
@@ -309,23 +339,24 @@ struct Timing {
     first_show: Option<Duration>,
     confirmed: usize,
     slowest: Duration,
-    closed_age: Option<Duration>,
+    closed: Option<Closed>,
 }
 pub fn run(light: bool, level: LabLevel) -> Check<()> {
     let mut timing = Timing::default();
     let result = trial(light, level, &mut timing);
     // Do not block on console output until after the layer has been destroyed.
     if let Some(first) = timing.first_show {
-        let age = timing.closed_age.ok_or("layer destruction unconfirmed")?;
+        let closed = timing.closed.ok_or("layer destruction unconfirmed")?;
         println!(
-            "LAB_OVERLAY first_show_us={} confirmations={} slowest_confirmation_us={} depth={} closed_age_us={}",
+            "LAB_OVERLAY first_show_us={} confirmations={} slowest_confirmation_us={} depth={} closed_age_us={} destroy_us={}",
             first.as_micros(),
             timing.confirmed,
             timing.slowest.as_micros(),
             level.depth(),
-            age.as_micros()
+            closed.age.as_micros(),
+            closed.destroy.as_micros()
         );
-        if age >= MAX_AGE {
+        if closed.age >= MAX_AGE {
             return Err("layer closed past geometry deadline");
         }
     } else {
@@ -375,22 +406,22 @@ fn trial(light: bool, level: LabLevel, timing: &mut Timing) -> Check<()> {
 
     request.try_send(()).map_err(|_| "initial request")?;
     let frame = result
-        .recv_timeout(MAX_AGE.saturating_sub(clock.elapsed()))
+        .recv_timeout(CLOSE_AFTER.saturating_sub(clock.elapsed()))
         .map_err(|_| "initial capture timeout or failure")??;
-    if clock.elapsed() >= MAX_AGE {
+    if clock.elapsed() >= CLOSE_AFTER {
         return Err("initial capture expired");
     }
     let process = explorer::pin_process(frame.pid, frame.born)?;
     let _system = Events::watch(frame.pid, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND)?;
     let _objects = Events::watch(frame.pid, EVENT_OBJECT_CREATE, EVENT_OBJECT_CONTENTSCROLLED)?;
-    let mut window = Layer::new(clock, &mut timing.closed_age)?;
+    let mut window = Layer::new(Layer::register()?, clock, &mut timing.closed)?;
     let strip = layer::prepare(window.hwnd, &frame, light)?;
     let mut interval = Duration::ZERO;
     let mut last = Duration::ZERO;
     let mut pending = None;
     let mut visible = false;
     loop {
-        pump()?;
+        pump(window.confirmed_start)?;
         let now = clock.elapsed();
         if next_wait(now, last, None)? == 0 {
             break;
@@ -422,7 +453,7 @@ fn trial(light: bool, level: LabLevel, timing: &mut Timing) -> Check<()> {
             return Err("popup moved");
         }
         unobstructed(&frame, window.hwnd)?;
-        pump()?;
+        pump(window.confirmed_start)?;
         // SAFETY: never block on Explorer, even on the first frame.
         if unsafe { WaitForSingleObject(process.0, 0) } != WAIT_TIMEOUT {
             return Err("Explorer process ended");
@@ -448,7 +479,7 @@ fn trial(light: bool, level: LabLevel, timing: &mut Timing) -> Check<()> {
             visible = true;
             // Showing the popup can synchronously dispatch messages. Check
             // them before waiting, even if the worker has not responded.
-            pump()?;
+            pump(window.confirmed_start)?;
         }
         let wait = next_wait(clock.elapsed(), last, pending.is_none().then_some(interval))?;
         if wait == 0 {
@@ -488,8 +519,9 @@ mod tests {
     }
     #[test]
     fn hidden_layer_has_no_owner_input_or_topmost_and_is_destroyed() {
-        let mut age = None;
-        let mut layer = Layer::new(Instant::now(), &mut age).unwrap();
+        let mut closed = None;
+        let instance = Layer::register().unwrap();
+        let layer = Layer::new(instance, Instant::now(), &mut closed).unwrap();
         let h = layer.hwnd;
         // SAFETY: the test never shows the window or accesses Explorer.
         unsafe {
@@ -533,11 +565,11 @@ mod tests {
             // Reuse the hidden test window for independent invalidations.
             // In production a trial ends permanently on the first signal.
             PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0)).unwrap();
-            assert_eq!(pump(), Err("view invalidated"));
+            assert_eq!(pump(Instant::now()), Err("view invalidated"));
             assert!(STALE.swap(false, Ordering::AcqRel));
             for message in [WM_CANCELMODE, WM_POWERBROADCAST] {
                 procedure(h, message, WPARAM(0), LPARAM(0));
-                assert_eq!(pump(), Err("view invalidated"));
+                assert_eq!(pump(Instant::now()), Err("view invalidated"));
                 assert!(STALE.swap(false, Ordering::AcqRel));
             }
             for event in [
@@ -546,35 +578,78 @@ mod tests {
                 EVENT_SYSTEM_FOREGROUND,
             ] {
                 changed(HWINEVENTHOOK::default(), event, h, 0, 0, 0, 0);
-                assert_eq!(pump(), Err("view invalidated"));
+                assert_eq!(pump(Instant::now()), Err("view invalidated"));
                 assert!(STALE.swap(false, Ordering::AcqRel));
             }
 
-            // Stand in for a live process and an unresponsive capture.
-            // Neither event is signalled. Never show any window in CI.
-            let process = common::Owned(CreateEventW(None, true, false, None).unwrap());
-            let ready = reply_event().unwrap();
-            layer.confirmed_start = Instant::now();
-            let mut wakes = 0;
-            loop {
-                pump().unwrap();
-                match next_wait(layer.confirmed_start.elapsed(), Duration::ZERO, None) {
-                    Ok(wait) if wait > 0 => {
-                        wait_for_activity(&process, &ready, wait).unwrap();
-                        wakes += 1;
-                    }
-                    Err("geometry expired") => break,
-                    other => panic!("unexpected timer state {other:?}"),
-                }
-            }
             drop(layer);
             assert!(!IsWindow(Some(h)).as_bool());
-            let age = age.unwrap();
-            assert!(age >= Duration::from_millis(479));
-            println!(
-                "LAB_EXPIRY hidden=true signals=6 waits={wakes} closed_age_us={}",
-                age.as_micros()
-            );
+            assert!(closed.is_some());
+            assert!(STALE.swap(false, Ordering::AcqRel));
+
+            // Only private hidden windows and test events. No foreign HWND
+            // or Explorer thread is delayed. Alternate a missing answer with
+            // a simulated 25 ms dispatch stall just before expiry.
+            let process = common::Owned(CreateEventW(None, true, false, None).unwrap());
+            let mut stalled = 0;
+            for sample in 0..20 {
+                let ready = reply_event().unwrap();
+                let mut closed = None;
+                let mut layer = Layer::new(instance, Instant::now(), &mut closed).unwrap();
+                let h = layer.hwnd;
+                assert!(!IsWindowVisible(h).as_bool());
+                layer.confirmed_start = Instant::now();
+                let mut wakes = 0;
+                let mut delayed = false;
+                loop {
+                    let age = layer.confirmed_start.elapsed();
+                    let stall_at = CLOSE_AFTER - Duration::from_millis(20);
+                    if sample % 2 == 1 && !delayed && (stall_at..CLOSE_AFTER).contains(&age) {
+                        // Model an answer queued while our own thread is late.
+                        SetEvent(HANDLE(ready.as_raw_handle())).unwrap();
+                        std::thread::sleep(Duration::from_millis(25));
+                        delayed = true;
+                    }
+                    match pump(layer.confirmed_start) {
+                        Err("geometry expired") => break,
+                        Ok(()) => {}
+                        other => panic!("unexpected pump state {other:?}"),
+                    }
+                    match next_wait(layer.confirmed_start.elapsed(), Duration::ZERO, None) {
+                        Ok(wait) if wait > 0 => {
+                            let wait = if sample % 2 == 1 && age < stall_at {
+                                wait.min((stall_at - age).as_millis().max(1) as u32)
+                            } else {
+                                wait
+                            };
+                            wait_for_activity(&process, &ready, wait).unwrap();
+                            wakes += 1;
+                        }
+                        Err("geometry expired") => break,
+                        other => panic!("unexpected timer state {other:?}"),
+                    }
+                }
+                drop(layer);
+                if delayed {
+                    // The late signal must not have been consumed as a renewal.
+                    assert_eq!(
+                        WaitForSingleObject(HANDLE(ready.as_raw_handle()), 0),
+                        WAIT_OBJECT_0
+                    );
+                    stalled += 1;
+                }
+                assert!(!IsWindow(Some(h)).as_bool());
+                assert!(STALE.swap(false, Ordering::AcqRel));
+                let closed = closed.unwrap();
+                println!(
+                    "LAB_EXPIRY hidden=true signals=6 sample={sample} delayed={delayed} waits={wakes} closed_age_us={} destroy_us={}",
+                    closed.age.as_micros(),
+                    closed.destroy.as_micros()
+                );
+                assert!(closed.age >= CLOSE_AFTER - Duration::from_millis(1));
+                assert!(closed.age < MAX_AGE);
+            }
+            assert!(stalled > 0, "no delayed reply was tested");
         }
     }
 }
