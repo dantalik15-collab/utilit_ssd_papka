@@ -121,16 +121,43 @@ impl Watch {
             _ => Err("watch event failed"),
         }
     }
-}
-impl Drop for Watch {
-    fn drop(&mut self) {
-        // SAFETY: cancellation may race with completion. Wait only on the worker.
-        // Never free kernel-visible storage until its event has been signaled.
+
+    // A final poll alone cannot tell whether a change won the race with
+    // cancellation. Only a confirmed cancellation of our request is clean.
+    pub(super) fn finish(mut self) -> Check<()> {
+        self.close()
+    }
+
+    fn close(&mut self) -> Check<()> {
+        let pending = std::mem::replace(&mut self.pending, std::ptr::null_mut());
+        if pending.is_null() {
+            return Ok(());
+        }
+        // SAFETY: consumed by finish or Drop, never polled again. Wait only
+        // on the worker. If the event cannot be confirmed, retain the buffer
+        // rather than freeing memory the kernel could still be writing.
         unsafe {
-            let _ = CancelIoEx(self.directory.0, Some(&raw const (*self.pending).io));
-            if WaitForSingleObject(self.event.0, INFINITE) == WAIT_OBJECT_0 {
-                drop(Box::from_raw(self.pending));
+            let io = &raw const (*pending).io;
+            let cancelled = CancelIoEx(self.directory.0, Some(io));
+            if WaitForSingleObject(self.event.0, INFINITE) != WAIT_OBJECT_0 {
+                return Err("watch shutdown failed");
+            }
+            let mut bytes = 0;
+            let completion = GetOverlappedResult(self.directory.0, io, &mut bytes, false);
+            drop(Box::from_raw(pending));
+            match completion {
+                Err(e) if cancelled.is_ok() && e.code() == ERROR_OPERATION_ABORTED.to_hresult() => {
+                    Ok(())
+                }
+                Ok(()) => Err("change at watch shutdown"),
+                Err(_) => Err("watch shutdown failed"),
             }
         }
+    }
+}
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        let _ = self.close();
     }
 }

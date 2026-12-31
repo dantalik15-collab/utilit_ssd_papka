@@ -534,6 +534,14 @@ impl<'a> Session<'a> {
         }
         self.check()
     }
+    // Keep the watch through aggregation. Nothing prepared by the caller
+    // escapes if the last validation or the I/O completion fails.
+    fn finish<T>(self, prepared: T) -> Check<T> {
+        self.boundary()?;
+        self.watch.finish()?;
+        check_budget(self.stop, self.started)?;
+        Ok(prepared)
+    }
     #[cfg(test)]
     fn read(&mut self, ready: impl FnMut(usize, Reading)) -> Check<([Reading; 3], bool)> {
         self.read_into(Schedule::default(), ready, None, &mut |_| {})
@@ -794,17 +802,15 @@ pub fn report(
     stop: &AtomicBool,
     progress: &mut dyn FnMut(u32),
 ) -> Check<Outcome> {
-    let mut b = Builder::lab();
-    let rows = scan_lab(schedule, Some(&mut b), emit, stop, progress)?;
-    b.finish_report(rows)
+    scan_lab(schedule, Some(Builder::lab()), emit, stop, progress)?.ok_or("missing report")
 }
 fn scan_lab(
     schedule: Schedule,
-    outline: Option<&mut Builder>,
+    mut outline: Option<Builder>,
     emit: &mut dyn FnMut(folder_meter::progress::Change),
     stop: &AtomicBool,
     progress: &mut dyn FnMut(u32),
-) -> Check<[Reading; 3]> {
+) -> Check<Option<Outcome>> {
     // SAFETY: applies to this diagnostic worker only, which exits after the run.
     unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN) }
         .map_err(|_| "background priority")?;
@@ -817,7 +823,7 @@ fn scan_lab(
         Some(target),
         stop,
         schedule,
-        outline,
+        outline.as_mut(),
         progress,
         |event| {
             emit(event);
@@ -842,13 +848,21 @@ fn scan_lab(
             println!("+{:?}  {}  {text}", started.elapsed(), NAMES[i]);
         },
     )?;
-    finish_scan(session, rows, console)
+    finish_scan(session, rows, outline)
 }
 
-fn finish_scan(mut session: Session<'_>, rows: [Reading; 3], console: bool) -> Check<[Reading; 3]> {
+fn finish_scan(
+    mut session: Session<'_>,
+    rows: [Reading; 3],
+    outline: Option<Builder>,
+) -> Check<Option<Outcome>> {
+    if let Some(builder) = outline {
+        let report = builder.finish_report(rows)?;
+        return session.finish(Some(report));
+    }
     // read_into already confirmed all three roots. Only --tree-d measures a
     // second lookup. A diagnostic cache miss must never start another scan.
-    if console && rows.iter().all(|r| matches!(r.size, Size::Complete(_))) {
+    if rows.iter().all(|r| matches!(r.size, Size::Complete(_))) {
         let now = Instant::now();
         if session.cached()? != Some(rows) {
             return Err("cache mismatch");
@@ -858,12 +872,9 @@ fn finish_scan(mut session: Session<'_>, rows: [Reading; 3], console: bool) -> C
             now.elapsed()
         );
     }
-    session.boundary()?;
-    drop(session);
-    if console {
-        println!("Снимок завершён. Дальнейшие изменения не отслеживаются.");
-    }
-    Ok(rows)
+    session.finish(())?;
+    println!("Снимок завершён. Дальнейшие изменения не отслеживаются.");
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -1848,26 +1859,39 @@ mod tests {
         f.write(path.clone(), 8192);
         let root = f.handle();
         for console in [false, true] {
-            let (session, rows) = cold(&root, None, None, |_| {}).unwrap();
+            let mut outline = (!console).then(Builder::lab);
+            let (session, rows) = cold(&root, None, outline.as_mut(), |_| {}).unwrap();
             PINNED_OPENS.set([0, 0]);
             ITEM_OPENS.set(0);
-            assert_eq!(finish_scan(session, rows, console).unwrap(), rows);
+            let result = finish_scan(session, rows, outline).unwrap();
+            if console {
+                assert!(result.is_none());
+            } else {
+                let Some(Outcome::Full(snapshot)) = result else {
+                    panic!("missing full report")
+                };
+                assert_eq!(rows[0].size, Size::Complete(snapshot.folders()[1].total()));
+            }
             assert_eq!(PINNED_OPENS.get()[1], u32::from(console));
             assert_eq!(ITEM_OPENS.get(), 0);
         }
         let (mut session, rows) = cold(&root, None, None, |_| {}).unwrap();
         session.cache = Some(Cache::default());
         ITEM_OPENS.set(0);
-        assert_eq!(finish_scan(session, rows, true), Err("cache mismatch"));
+        assert_eq!(
+            finish_scan(session, rows, None).err(),
+            Some("cache mismatch")
+        );
         assert_eq!(ITEM_OPENS.get(), 0);
-        let (session, rows) = cold(&root, None, None, |_| {}).unwrap();
+        let mut outline = Builder::lab();
+        let (session, rows) = cold(&root, None, Some(&mut outline), |_| {}).unwrap();
         let mut writer = OpenOptions::new().append(true).open(path).unwrap();
         writer.write_all(&[1; 4096]).unwrap();
         drop(writer);
         assert_eq!(session.watch.wait(2000), Err(super::super::watch::CHANGED));
         assert_eq!(
-            finish_scan(session, rows, false),
-            Err(super::super::watch::CHANGED)
+            finish_scan(session, rows, Some(outline)).err(),
+            Some(super::super::watch::CHANGED)
         );
         println!("LAB_FINISH report_reopens=0 cache_miss_rescans=0 late_write=rejected");
     }
@@ -1975,8 +1999,10 @@ mod tests {
                 resets += usize::from(event.is_none());
             })
             .unwrap();
-            let rows = finish_scan(session, rows, false).unwrap();
-            let snapshot = builder.finish(rows).unwrap();
+            let Some(Outcome::Full(snapshot)) = finish_scan(session, rows, Some(builder)).unwrap()
+            else {
+                panic!("missing nested report")
+            };
             println!(
                 "LAB_DEPTH fresh={fresh} resets={resets} snapshot=true us={}",
                 started.elapsed().as_micros()
@@ -2048,7 +2074,7 @@ mod tests {
                 let expected = f.write(dir.join("data.txt"), 16384);
                 let root = f.handle();
                 let mut builder = Builder::lab();
-                let (_session, rows) = cold_with(
+                let (session, rows) = cold_with(
                     &root,
                     None,
                     stop,
@@ -2057,7 +2083,10 @@ mod tests {
                     progress,
                     emit,
                 )?;
-                let snapshot = builder.finish(rows)?;
+                let Some(Outcome::Full(snapshot)) = finish_scan(session, rows, Some(builder))?
+                else {
+                    return Err("missing full report");
+                };
                 assert_eq!(snapshot.folders()[1].total(), expected);
                 Ok(Outcome::Full(snapshot))
             },

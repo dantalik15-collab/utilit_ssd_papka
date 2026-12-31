@@ -288,3 +288,73 @@ fn measured_bars_follow_identity_and_stop_after_mutation_or_cancel() {
     assert_eq!(fresh.cached(), Err("session revoked"));
     println!("LAB_INDICATORS ntfs=true permutations=6 frames=12 stale=0 cancelled=0");
 }
+
+#[test]
+fn nested_prepared_frame_does_not_escape_after_watch_or_object_change() {
+    let mut f = Fixture::create("prepared");
+    let parent = f.branch(1);
+    let dirs = NAMES.map(|name| f.dir(&parent, name));
+    let path = dirs[2].join("prepared.bin");
+    let bytes = f.write(path.clone(), 8192);
+    assert!(bytes > 0);
+    let root = f.handle();
+    let level = LabLevel::new(1).unwrap();
+    let (frame, _) = test_frame(level, [2, 0, 1]);
+    let stop = AtomicBool::new(false);
+    let prepare = || {
+        let mut builder = Builder::lab();
+        let (session, rows) = cold_with(
+            &root,
+            None,
+            &stop,
+            Schedule::default(),
+            Some(&mut builder),
+            &mut |_| {},
+            |_| {},
+        )
+        .unwrap();
+        let snapshot = builder.finish(rows).unwrap();
+        let (_, ids) = frame.level.resolve(&snapshot).unwrap();
+        let sizes = ids.map(|id| snapshot.folders()[id].total());
+        assert_eq!(sizes, [0, 0, bytes]);
+        crate::raster::paint(&frame, false, sizes, |_, plan, pixels| {
+            check_pixels(pixels, plan, [2, 0, 1], false, [0, 0, 112]);
+            Ok(())
+        })
+        .unwrap();
+        (session, sizes)
+    };
+
+    let (session, sizes) = prepare();
+    ITEM_OPENS.set(0);
+    assert_eq!(session.finish(sizes), Ok(sizes));
+    assert_eq!(ITEM_OPENS.get(), 0);
+
+    let (session, sizes) = prepare();
+    stop.store(true, Ordering::Release);
+    assert_eq!(session.finish(sizes), Err("scan cancelled"));
+    stop.store(false, Ordering::Release);
+
+    // Restore the same directory before committing the prepared result.
+    let (session, sizes) = prepare();
+    let saved = parent.join("saved");
+    fs::rename(&dirs[2], &saved).unwrap();
+    fs::create_dir(&dirs[2]).unwrap();
+    let event = session.watch.wait(2000);
+    fs::remove_dir(&dirs[2]).unwrap();
+    fs::rename(&saved, &dirs[2]).unwrap();
+    assert_eq!(event, Err(super::super::watch::MEMBERSHIP));
+    assert!(session.finish(sizes).is_err());
+
+    // Force the last-poll/CancelIoEx race without sleeping or mocking I/O.
+    let (session, _) = prepare();
+    session.boundary().unwrap();
+    let mut writer = fs::OpenOptions::new().append(true).open(path).unwrap();
+    writer.write_all(&[1; 4096]).unwrap();
+    drop(writer);
+    assert_eq!(session.watch.wait(2000), Err(super::super::watch::CHANGED));
+    assert_eq!(session.watch.finish(), Err("change at watch shutdown"));
+    println!(
+        "LAB_PREPARED nested=1 stable=ok reopen_files=0 cancelled=rejected restored=rejected late_write=rejected"
+    );
+}

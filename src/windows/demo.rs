@@ -144,9 +144,11 @@ impl Notice {
             | "directory membership changed"
             | "object identity changed"
             | "unexpected file identity" => "Состав папок изменился. Проверьте путь и нажмите F5.",
-            "watch buffer lost" | "watch completion failed" | "watch event failed" => {
-                "Потеряно наблюдение за папками. Данные отозваны."
-            }
+            "change at watch shutdown" => "Во время завершения изменились данные. Нажмите F5.",
+            "watch buffer lost"
+            | "watch completion failed"
+            | "watch event failed"
+            | "watch shutdown failed" => "Потеряно наблюдение за папками. Данные отозваны.",
             "drive changed" | "tree changed" => "Изменился диск или состав папок. Данные отозваны.",
             "excluded before open" | "unsupported attributes" => {
                 "Путь содержит ссылку или неподдерживаемый объект."

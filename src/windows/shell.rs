@@ -48,6 +48,18 @@ impl Drop for Pidl {
     }
 }
 
+// Compare canonical COM identity only within one STA sample. A recycled
+// HWND or the same path in a replacement view is not sufficient.
+fn same_view(first: &impl Interface, last: &impl Interface) -> Check<()> {
+    use windows::core::IUnknown;
+    let a = first.cast::<IUnknown>().map_err(|_| "view identity")?;
+    let b = last.cast::<IUnknown>().map_err(|_| "view identity")?;
+    if a.as_raw() != b.as_raw() {
+        return Err("active view replaced");
+    }
+    Ok(())
+}
+
 fn read(top: HWND, pid: u32, overlay: bool, level: LabLevel) -> Check<Shell> {
     // SAFETY: STA initialized by the caller. All COM objects are local and
     // dropped before CoUninitialize. No strings from UIA are used as paths.
@@ -157,21 +169,19 @@ fn read(top: HWND, pid: u32, overlay: bool, level: LabLevel) -> Check<Shell> {
             }
             origins[slot] = (point.x, point.y);
         }
-        if GetForegroundWindow() != top
-            || host
-                .QueryActiveShellView()
-                .and_then(|v| v.GetWindow())
-                .map_err(|_| "recheck view")?
-                != child
+        let latest = host.QueryActiveShellView().map_err(|_| "recheck view")?;
+        if GetForegroundWindow() != top || latest.GetWindow().map_err(|_| "recheck view")? != child
         {
             return Err("view changed");
         }
-        // The same view HWND may host a different folder after navigation.
-        // Re-read both the URL and the absolute PIDL from the current view.
+        same_view(&active, &latest)?;
+        // The same view can navigate in place. Resolve the parent from the
+        // just-queried active view, never via the earlier IFolderView.
         check_location()?;
-        let current: IPersistFolder2 = view.GetFolder().map_err(|_| "recheck folder")?;
+        let current_view: IFolderView = latest.cast().map_err(|_| "recheck folder view")?;
+        let current: IPersistFolder2 = current_view.GetFolder().map_err(|_| "recheck folder")?;
         let end = Pidl::new(current.GetCurFolder().map_err(|_| "recheck parent")?)?;
-        if !level.parent_matches(&end.path()?) {
+        if !level.parent_matches(&end.path()?) || GetForegroundWindow() != top {
             return Err("lab parent changed");
         }
         Ok(Shell {
@@ -231,5 +241,24 @@ fn sample(hwnd: isize, pid: u32, overlay: bool, level: LabLevel) -> Check<Shell>
         let result = read(HWND(hwnd as *mut _), pid, overlay, level);
         CoUninitialize();
         result
+    }
+}
+
+#[test]
+fn native_view_check_rejects_replacement_in_same_apartment() {
+    use windows::Win32::UI::Accessibility::{CUIAutomation8, IUIAutomation2};
+    // SAFETY: fresh STA. Use two local COM objects, no Explorer or desktop.
+    unsafe {
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
+        {
+            let api: IUIAutomation2 =
+                CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER).unwrap();
+            let first = api.CreateCacheRequest().unwrap();
+            let alias = first.cast::<windows::core::IUnknown>().unwrap();
+            let next = api.CreateCacheRequest().unwrap();
+            assert_eq!(same_view(&first, &alias), Ok(()));
+            assert_eq!(same_view(&first, &next), Err("active view replaced"));
+        }
+        CoUninitialize();
     }
 }
