@@ -3,7 +3,7 @@
 use crate::{
     Size,
     binding::Check,
-    scan::Reading,
+    scan::{Reading, Schedule},
     snapshot::{Outcome, Snapshot},
 };
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -16,7 +16,8 @@ use std::time::{Duration, Instant};
 pub const ATTEMPTS: usize = 3;
 pub const TIMEOUT: Duration = Duration::from_secs(15);
 pub type Change = Option<(usize, Reading)>;
-pub type Scan = fn(&mut dyn FnMut(Change), &AtomicBool, &mut dyn FnMut(u32)) -> Check<Outcome>;
+pub type Scan =
+    fn(Schedule, &mut dyn FnMut(Change), &AtomicBool, &mut dyn FnMut(u32)) -> Check<Outcome>;
 
 const INTERVAL: Duration = Duration::from_millis(250);
 const COUNT_EVENTS: usize = (TIMEOUT.as_millis() / INTERVAL.as_millis()) as usize;
@@ -102,7 +103,7 @@ impl Drop for Job {
     }
 }
 impl Job {
-    pub fn start(scan: Scan, wake: impl Fn() + Send + 'static) -> Check<Self> {
+    pub fn start(scan: Scan, schedule: Schedule, wake: impl Fn() + Send + 'static) -> Check<Self> {
         let (send, incoming) = mpsc::sync_channel(CAPACITY);
         let started = Instant::now();
         let cancelled = Arc::new(AtomicBool::new(false));
@@ -116,6 +117,7 @@ impl Job {
                 };
                 let mut pace = Pace::default();
                 let result = scan(
+                    schedule,
                     &mut |change| notify(Event::Change(change)),
                     &stop,
                     &mut |count| {
@@ -324,7 +326,7 @@ mod tests {
     fn all_attempts_fit_without_waiting_for_the_window() {
         let (done, wake) = mpsc::channel();
         let mut job = Job::start(
-            |emit, _, _| {
+            |_, emit, _, _| {
                 for n in [12, 7, 0] {
                     for i in 0..3 {
                         emit(Some((i, complete(n))));
@@ -335,6 +337,7 @@ mod tests {
                 }
                 Builder::lab().finish_report([complete(0); 3])
             },
+            Schedule::default(),
             move || {
                 let _ = done.send(());
             },

@@ -45,6 +45,17 @@ pub enum Schedule {
     ShortStart,
     #[default]
     ThreeWay,
+    /// Hints affect only the initial three turns. Every slot is scanned anew.
+    Refresh([bool; 3]),
+}
+
+const FIRST_TURN: u32 = 32;
+
+impl Schedule {
+    pub(crate) fn after_complete(rows: [Reading; 3]) -> Self {
+        // A directory needs one more step to confirm the end.
+        Self::Refresh(rows.map(|row| row.visited < FIRST_TURN))
+    }
 }
 
 /// Each callback advances an independent directory cursor by at most one entry.
@@ -66,15 +77,27 @@ pub fn run_with<const N: usize, E>(
     let mut rows = [Reading::default(); N];
     let mut bytes = [0u128; N];
     let mut remaining = N;
-    // Split the old second turn to lend 32 calls to the third folder.
-    // Resume the second first: it waits for at most 32 extra entries,
-    // even if the first folder is huge. Keep the 128-call budget per
-    // folder and bound the extra switches independently of level size.
+    // Keep the 128-step prefix per slot. On refresh only, let formerly
+    // short branches go first. A stale hint can neither skip a branch nor
+    // extend its turn. All checks, rows and callbacks use original slots.
+    let mut order = [0, 1, 2];
+    if let Schedule::Refresh(short) = schedule {
+        order.sort_unstable_by_key(|&slot| (!short[slot], slot));
+    }
+    let rest = 128 - FIRST_TURN;
+    let triple = [
+        (order[0], FIRST_TURN),
+        (order[1], FIRST_TURN),
+        (order[2], FIRST_TURN),
+        (1, rest),
+        (0, rest),
+        (2, rest),
+    ];
     let (prefix, start): (&[(usize, u32)], usize) = match schedule {
-        Schedule::ThreeWay if N >= 3 => {
-            (&[(0, 32), (1, 32), (2, 32), (1, 96), (0, 96), (2, 96)], 3)
+        Schedule::ThreeWay | Schedule::Refresh(_) if N >= 3 => (&triple, 3),
+        Schedule::ThreeWay | Schedule::Refresh(_) | Schedule::ShortStart if N >= 2 => {
+            (&[(0, FIRST_TURN), (1, 128), (0, rest)], 2)
         }
-        Schedule::ThreeWay | Schedule::ShortStart if N >= 2 => (&[(0, 32), (1, 128), (0, 96)], 2),
         _ => (&[], 0),
     };
     let turns = prefix

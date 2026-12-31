@@ -3,7 +3,7 @@
 use crate::{
     Size,
     binding::{Check, NAMES},
-    scan::Reading,
+    scan::{Reading, Schedule},
 };
 
 pub const MAX_FOLDERS: usize = 2048;
@@ -57,7 +57,7 @@ impl Folder {
     }
 }
 
-pub struct Snapshot(Vec<Folder>);
+pub struct Snapshot(Vec<Folder>, Schedule);
 
 /// Only a full report carries navigable folders. An incomplete scan
 /// releases all descendant names and exposes just the three root readings.
@@ -66,6 +66,11 @@ pub enum Outcome {
     Summary([Reading; 3]),
 }
 impl Snapshot {
+    /// Only three scheduling flags survive the UI reset, never measurements.
+    pub fn refresh_schedule(&self) -> Schedule {
+        self.1
+    }
+
     /// The completed tree already contains the denominator. Exclude files
     /// directly in the parent and include children on every screen page.
     pub fn child_bar(&self, parent: usize, slot: usize, width: u32) -> Option<crate::Bar> {
@@ -175,7 +180,7 @@ impl Builder {
             }
         }
         Ok(if complete {
-            Outcome::Full(Snapshot(self.0))
+            Outcome::Full(Snapshot(self.0, Schedule::after_complete(rows)))
         } else {
             Outcome::Summary(rows)
         })

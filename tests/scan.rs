@@ -478,3 +478,84 @@ fn first_result_delay_is_bounded_across_turn_boundaries() {
     );
     assert!(outcomes[0] > 0 && outcomes[2] > 0);
 }
+
+#[test]
+fn refresh_uses_only_previous_work_and_preserves_original_slots() {
+    use folder_meter::snapshot::Builder;
+    let mut builder = Builder::lab();
+    let mut counts = [32, 31, 0];
+    let rows = scan::run::<3, ()>(
+        || Ok(()),
+        |slot| {
+            if counts[slot] == 0 {
+                return Ok(End);
+            }
+            counts[slot] -= 1;
+            // Many empty files in slot 0, much more space in slot 1.
+            let bytes = if slot == 1 { 1 << 30 } else { 0 };
+            builder.add_file(slot + 1, bytes).unwrap();
+            Ok(Bytes(bytes))
+        },
+        |_, _| {},
+    )
+    .unwrap();
+    let plan = builder.finish(rows).unwrap().refresh_schedule();
+    assert!(matches!(plan, scan::Schedule::Refresh([false, true, true])));
+    let mut left = [1, 2, 3];
+    let mut seen = Vec::new();
+    let fresh = scan::run_with::<3, ()>(
+        plan,
+        || Ok(()),
+        |slot| {
+            if left[slot] == 0 {
+                return Ok(End);
+            }
+            left[slot] -= 1;
+            Ok(Bytes(4096))
+        },
+        |slot, _| seen.push(slot),
+    )
+    .unwrap();
+    assert_eq!(seen, [1, 2, 0]);
+    assert_eq!(
+        fresh.map(|r| r.size),
+        [4096, 8192, 12288].map(Size::Complete)
+    );
+}
+
+#[test]
+fn stale_refresh_hints_cannot_skip_work_or_change_errors() {
+    for mask in 0..8 {
+        let short = std::array::from_fn(|i| mask & (1 << i) != 0);
+        let mut calls = Vec::new();
+        let mut visited = [0; 3];
+        let rows = scan::run_with::<3, ()>(
+            scan::Schedule::Refresh(short),
+            || Ok(()),
+            |i| {
+                calls.push(i);
+                visited[i] += 1;
+                Ok(match (i, visited[i]) {
+                    (0, 129) => Limit,
+                    (1, 130) => End,
+                    (2, 1154) => End,
+                    (1, 33) => ChildDenied,
+                    _ => Bytes(1),
+                })
+            },
+            |_, _| {},
+        )
+        .unwrap();
+        let mut order = [0, 1, 2];
+        order.sort_by_key(|&slot| !short[slot]);
+        for (turn, slot) in order.into_iter().enumerate() {
+            assert_eq!(calls[turn * 32..turn * 32 + 32], [slot; 32]);
+        }
+        assert_eq!(
+            rows.map(|r| r.size),
+            [Size::Limited, Size::Partial(128), Size::Complete(1153)]
+        );
+        assert_eq!(rows[1].denied, 1);
+        assert_eq!(visited, [129, 130, 1154]);
+    }
+}

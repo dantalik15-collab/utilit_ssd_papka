@@ -752,18 +752,27 @@ fn cold_with<'a>(
 }
 
 pub fn measure() -> Check<()> {
-    scan_lab(None, &mut |_| {}, &UNINTERRUPTED, &mut |_| {}).map(|_| ())
+    scan_lab(
+        Schedule::default(),
+        None,
+        &mut |_| {},
+        &UNINTERRUPTED,
+        &mut |_| {},
+    )
+    .map(|_| ())
 }
 pub fn report(
+    schedule: Schedule,
     emit: &mut dyn FnMut(folder_meter::progress::Change),
     stop: &AtomicBool,
     progress: &mut dyn FnMut(u32),
 ) -> Check<Outcome> {
     let mut b = Builder::lab();
-    let rows = scan_lab(Some(&mut b), emit, stop, progress)?;
+    let rows = scan_lab(schedule, Some(&mut b), emit, stop, progress)?;
     b.finish_report(rows)
 }
 fn scan_lab(
+    schedule: Schedule,
     outline: Option<&mut Builder>,
     emit: &mut dyn FnMut(folder_meter::progress::Change),
     stop: &AtomicBool,
@@ -780,7 +789,7 @@ fn scan_lab(
         &root,
         Some(target),
         stop,
-        Schedule::default(),
+        schedule,
         outline,
         progress,
         |event| {
@@ -2005,7 +2014,7 @@ mod tests {
         use folder_meter::progress::{Job, Update};
         let (wake, wait) = std::sync::mpsc::channel();
         let mut job = Job::start(
-            |emit, stop, progress| {
+            |schedule, emit, stop, progress| {
                 let mut f = Fixture::create("channel");
                 let parent = f.branch(0);
                 let dir = f.dir(&parent, "Projects");
@@ -2016,7 +2025,7 @@ mod tests {
                     &root,
                     None,
                     stop,
-                    Schedule::default(),
+                    schedule,
                     Some(&mut builder),
                     progress,
                     emit,
@@ -2025,6 +2034,7 @@ mod tests {
                 assert_eq!(snapshot.folders()[1].total(), expected);
                 Ok(Outcome::Full(snapshot))
             },
+            Schedule::Refresh([false, true, true]),
             move || {
                 let _ = wake.send(());
             },

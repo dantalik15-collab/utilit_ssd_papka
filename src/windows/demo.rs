@@ -5,7 +5,7 @@ use folder_meter::{
     binding::NAMES,
     lab::LabLevel,
     progress::{Job, Preview, Scan, Update},
-    scan::Reading,
+    scan::{Reading, Schedule},
 };
 use std::{
     cell::{Cell, OnceCell, RefCell},
@@ -871,13 +871,13 @@ struct Active {
 }
 
 impl Active {
-    fn start(scan: Scan) -> Result<Self> {
+    fn start(scan: Scan, schedule: Schedule) -> Result<Self> {
         // SAFETY: transfer ownership of a new, unnamed event once.
         let event = Arc::new(unsafe {
             OwnedHandle::from_raw_handle(CreateEventW(None, false, false, None)?.0)
         });
         let wake = Arc::clone(&event);
-        let job = Job::start(scan, move || {
+        let job = Job::start(scan, schedule, move || {
             // SAFETY: the Arc keeps the event live through the call.
             unsafe {
                 let _ = SetEvent(HANDLE(wake.as_raw_handle()));
@@ -903,6 +903,19 @@ impl Active {
         }
         Ok(())
     }
+}
+
+fn begin_refresh(level: LabLevel) -> Schedule {
+    // Nested launches suppress all previews. No ordering hint is needed.
+    let schedule = REPORT.with_borrow(|report| {
+        report
+            .as_ref()
+            .filter(|_| level == LabLevel::ROOT)
+            .map(|report| report.snapshot.refresh_schedule())
+            .unwrap_or_default()
+    });
+    reset_view();
+    schedule
 }
 
 fn reset_view() {
@@ -985,7 +998,9 @@ fn message_loop(h: HWND, report: Option<(Scan, LabLevel)>) -> Result<()> {
     unsafe {
         let mut msg = MSG::default();
         let level = report.map_or(LabLevel::ROOT, |(_, level)| level);
-        let mut active = report.map(|(scan, _)| Active::start(scan)).transpose()?;
+        let mut active = report
+            .map(|(scan, _)| Active::start(scan, Schedule::default()))
+            .transpose()?;
         let mut stopped = None;
         loop {
             let was_busy = active.is_some();
@@ -1056,10 +1071,10 @@ fn message_loop(h: HWND, report: Option<(Scan, LabLevel)>) -> Result<()> {
                     && !was_busy
                 {
                     stopped = None;
-                    reset_view();
+                    let schedule = begin_refresh(level);
                     let _ = InvalidateRect(Some(h), None, false);
                     let _ = UpdateWindow(h);
-                    active = Some(Active::start(scan)?);
+                    active = Some(Active::start(scan, schedule)?);
                     continue;
                 }
             }

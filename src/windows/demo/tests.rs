@@ -68,13 +68,22 @@ fn report_sort_preserves_identity_on_ties_back_and_page_change() {
 #[test]
 fn native_report_worker_wakes_window_and_refresh_clears_all_old_state() {
     use windows::Win32::System::Threading::WaitForSingleObject;
-    let mut active = Active::start(|emit, _, _| {
-        let rows = complete([0, 0, 0]);
-        for i in [2, 0, 1] {
-            emit(Some((i, rows[i])));
-        }
-        Builder::lab().finish_report(rows)
-    })
+    let mut active = Active::start(
+        |schedule, emit, _, _| {
+            assert!(matches!(schedule, Schedule::ThreeWay));
+            let mut rows = complete([0, 0, 0]);
+            rows[0].visited = 32;
+            let mut b = Builder::lab();
+            for _ in 0..32 {
+                b.add_file(1, 0).unwrap();
+            }
+            for i in [2, 0, 1] {
+                emit(Some((i, rows[i])));
+            }
+            b.finish_report(rows)
+        },
+        Schedule::default(),
+    )
     .unwrap();
     let snapshot = loop {
         let handle = HANDLE(active.event.as_raw_handle());
@@ -97,8 +106,12 @@ fn native_report_worker_wakes_window_and_refresh_clears_all_old_state() {
         report: true,
         largest_first: true,
     });
-    reset_view();
+    assert!(matches!(
+        begin_refresh(LabLevel::ROOT),
+        Schedule::Refresh([false, true, true])
+    ));
     assert!(REPORT.with_borrow(Option::is_none));
+    assert!(matches!(begin_refresh(LabLevel::ROOT), Schedule::ThreeWay));
     assert_eq!(PREVIEW.get(), Preview::default());
     let v = STATE.get();
     assert!(v.light && v.report && !v.largest_first);
@@ -300,6 +313,7 @@ fn native_cancel_while_worker_is_blocked() {
     };
     static ACK: AtomicBool = AtomicBool::new(false);
     fn stalled(
+        _: Schedule,
         _: &mut dyn FnMut(folder_meter::progress::Change),
         stop: &AtomicBool,
         _: &mut dyn FnMut(u32),
@@ -503,4 +517,15 @@ fn nested_start_never_uses_root_values_or_an_old_folder_id() {
     assert_eq!(r.current(v).name(), NAMES[1]);
     r.input(&mut v, 8);
     assert_eq!((v.folder, v.row), (None, 1));
+}
+
+#[test]
+fn nested_launch_never_reuses_root_priority() {
+    let report = Report::new(Builder::lab().finish(complete([0, 0, 0])).unwrap()).unwrap();
+    REPORT.with_borrow_mut(|r| *r = Some(Rc::new(report)));
+    assert!(matches!(
+        begin_refresh(LabLevel::new(1).unwrap()),
+        Schedule::ThreeWay
+    ));
+    assert!(REPORT.with_borrow(Option::is_none));
 }

@@ -78,7 +78,8 @@ pub(super) fn run(hosted: bool) {
     assert!(expected > 0);
     let root = f.handle();
     let target = hosted.then(|| device().expect("runner drive"));
-    // SAFETY: change the isolated test thread only for the two scans.
+    let mut refresh = Schedule::default();
+    // SAFETY: change only the isolated test thread for these scans.
     unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN).unwrap() };
     for pass in ["flat_first", "flat_changed"] {
         TRACE.set(Some(Vec::with_capacity(42)));
@@ -175,6 +176,7 @@ pub(super) fn run(hosted: bool) {
             assert_eq!(folder.files(), count);
         }
         assert_eq!(snapshot.folders()[1].direct(), expected);
+        refresh = snapshot.refresh_schedule();
         drop(snapshot);
         println!(
             "LAB_FLAT {pass} files={COUNT} bytes={expected} small_us={small_us} scan_us={scan_us} cache_us={cache_us} resets={resets}"
@@ -202,8 +204,53 @@ pub(super) fn run(hosted: bool) {
         drop(session);
         meter.finish(pass, 1);
     }
-    compare_start(&root, target, small, false);
-    compare_start(&root, target, small, true);
+    for trial in [Trial::Metadata, Trial::Page, Trial::Refresh(refresh)] {
+        compare_start(&root, target, small, trial);
+    }
+    // A real refresh must account for changes made after the last snapshot.
+    let extra = f.write(f.branch(1).join("changed.bin"), 16384);
+    let mut outline = Builder::lab();
+    let mut first = None;
+    let mut resets = 0;
+    ITEM_OPENS.set(0);
+    let start = Instant::now();
+    let (session, rows) = cold_with(
+        &root,
+        target,
+        &UNINTERRUPTED,
+        refresh,
+        Some(&mut outline),
+        &mut |_| {},
+        |event| match event {
+            None => {
+                resets += 1;
+                first = None;
+                ITEM_OPENS.set(0);
+            }
+            Some((slot, row)) if first.is_none() => {
+                first = Some(start.elapsed().as_micros());
+                assert_eq!((slot, row.size), (1, Size::Complete(small + extra)));
+                assert_eq!(ITEM_OPENS.get(), 0);
+            }
+            _ => {}
+        },
+    )
+    .unwrap();
+    let scan = start.elapsed().as_micros();
+    assert_eq!(rows.map(|r| r.visited), [COUNT, 2, 0]);
+    assert_eq!(
+        rows.map(|r| r.size),
+        [expected, small + extra, 0].map(Size::Complete)
+    );
+    let tree = outline.finish(rows).unwrap();
+    assert_eq!(tree.folders()[0].files(), COUNT + 2);
+    session.boundary().unwrap();
+    drop(session);
+    println!(
+        "LAB_F5 new_bytes={} first_us={} scan_us={scan} resets={resets}",
+        small + extra,
+        first.unwrap()
+    );
     // SAFETY: restore the test thread before cleanup.
     unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END).unwrap() };
     let temp = files.dir.parent().unwrap().parent().unwrap().to_owned();
@@ -214,9 +261,16 @@ pub(super) fn run(hosted: bool) {
     println!("LAB_FLAT cleanup=ok");
 }
 
+#[derive(Clone, Copy)]
+enum Trial {
+    Metadata,
+    Page,
+    Refresh(Schedule),
+}
+
 // Same populated tree, alternating order. No application cache survives a
 // trial. Stop both variants at the first small row, before any full scan.
-fn compare_start(root: &Owned, target: Option<Volume>, small: u128, compare_page: bool) {
+fn compare_start(root: &Owned, target: Option<Volume>, small: u128, trial: Trial) {
     const PAIRS: usize = 40;
     let mut times = [[Duration::ZERO; PAIRS]; 2];
     let mut setup = times;
@@ -233,8 +287,8 @@ fn compare_start(root: &Owned, target: Option<Volume>, small: u128, compare_page
             // Keep the watch, handle lifetimes and listing checks identical.
             // Change only one factor at a time.
             METADATA_READS.set(0);
-            EXTRA_READS.set(!compare_page && mode == 0);
-            FULL_PAGE.set(compare_page && mode == 0);
+            EXTRA_READS.set(matches!(trial, Trial::Metadata) && mode == 0);
+            FULL_PAGE.set(matches!(trial, Trial::Page) && mode == 0);
             MEASURE.set(true);
             let start = Instant::now();
             let mut session = Session::start(root, target, &stop).unwrap();
@@ -243,8 +297,12 @@ fn compare_start(root: &Owned, target: Option<Volume>, small: u128, compare_page
             let calls = METADATA_READS.get();
             let previous = reads[mode].replace(calls);
             assert!(previous.is_none_or(|n| n == calls));
+            let plan = match (trial, mode) {
+                (Trial::Refresh(hint), 1) => hint,
+                _ => Schedule::default(),
+            };
             let result = session.read_into(
-                Schedule::default(),
+                plan,
                 |slot, row| {
                     elapsed = Some(start.elapsed());
                     assert_eq!((slot, row.size), (1, Size::Complete(small)));
@@ -258,7 +316,14 @@ fn compare_start(root: &Owned, target: Option<Volume>, small: u128, compare_page
             assert_eq!(result, Err("scan cancelled"));
             assert!(session.confirmed.iter().all(Option::is_none));
             assert_eq!(PINNED_OPENS.get()[1], 2);
-            assert_eq!(ITEM_OPENS.get(), 32);
+            assert_eq!(
+                ITEM_OPENS.get(),
+                if matches!(plan, Schedule::Refresh(_)) {
+                    0
+                } else {
+                    32
+                }
+            );
             if pair != 0 {
                 setup[mode][pair - 1] = initialized;
                 pages[mode][pair - 1] = read;
@@ -267,16 +332,26 @@ fn compare_start(root: &Owned, target: Option<Volume>, small: u128, compare_page
         }
     }
     let [old, new] = reads.map(Option::unwrap);
-    let (tag, variant) = if compare_page {
-        assert_eq!(old, new);
-        ("LAB_PAGE", "compact")
-    } else {
-        // Lab parent plus three branches before and after the watch.
-        assert_eq!(old - new, 7 * 3);
-        println!("LAB_ANCHOR setup_metadata_before={old} after={new} opens=2");
-        ("LAB_COMPARE", "single_read")
+    let (tag, variant) = match trial {
+        Trial::Metadata => {
+            assert_eq!(old - new, 7 * 3);
+            println!("LAB_ANCHOR setup_metadata_before={old} after={new} opens=2");
+            ("LAB_COMPARE", "single_read")
+        }
+        Trial::Page => {
+            assert_eq!(old, new);
+            ("LAB_PAGE", "compact")
+        }
+        Trial::Refresh(_) => {
+            assert_eq!(old, new);
+            ("LAB_F5", "hint")
+        }
     };
     for (stage, times) in [("setup", setup), ("listing", pages), ("small", times)] {
+        // With a hint we list a different branch first.
+        if stage == "listing" && matches!(trial, Trial::Refresh(_)) {
+            continue;
+        }
         let faster = times[1]
             .iter()
             .zip(&times[0])
