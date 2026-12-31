@@ -9,6 +9,7 @@ const COUNT: u32 = 100_000;
 // Only the isolated flat test opts in. Record instants on its scanner
 // thread and defer all formatting and printing until after the scan.
 thread_local! {
+    pub(super) static REOPEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static TRACE: std::cell::RefCell<Option<Vec<(&'static str, Instant)>>> =
         const { std::cell::RefCell::new(None) };
     static DETAILS: std::cell::RefCell<Option<Vec<(&'static str, Duration)>>> =
@@ -208,6 +209,7 @@ pub(super) fn run(hosted: bool) {
 fn compare_start(root: &Owned, target: Option<Volume>, small: u128) {
     const PAIRS: usize = 40;
     let mut times = [[Duration::ZERO; PAIRS]; 2];
+    let mut setup = times;
     for pair in 0..=PAIRS {
         for turn in 0..2 {
             let mode = (pair + turn) % 2;
@@ -216,12 +218,13 @@ fn compare_start(root: &Owned, target: Option<Volume>, small: u128) {
             let mut elapsed = None;
             PINNED_OPENS.set([0, 0]);
             ITEM_OPENS.set(0);
+            // Only initial discovery differs. Both paths use the confirmed
+            // metadata handles and the same listing checks during the scan.
+            REOPEN.set(mode == 0);
             let start = Instant::now();
             let mut session = Session::start(root, target, &stop).unwrap();
-            if mode == 0 {
-                // Force the existing named-open fallback for comparison.
-                session.confirmed = Default::default();
-            }
+            let initialized = start.elapsed();
+            REOPEN.set(false);
             let result = session.read_into(
                 Schedule::default(),
                 |slot, row| {
@@ -234,28 +237,32 @@ fn compare_start(root: &Owned, target: Option<Volume>, small: u128) {
             );
             assert_eq!(result, Err("scan cancelled"));
             assert!(session.confirmed.iter().all(Option::is_none));
-            assert_eq!(PINNED_OPENS.get()[1], [3, 2][mode]);
+            assert_eq!(PINNED_OPENS.get()[1], [2, 1][mode]);
             assert_eq!(ITEM_OPENS.get(), 32);
             if pair != 0 {
+                setup[mode][pair - 1] = initialized;
                 times[mode][pair - 1] = elapsed.unwrap();
             }
         }
     }
-    let faster = times[1]
-        .iter()
-        .zip(&times[0])
-        .filter(|(new, old)| new < old)
-        .count();
-    println!("LAB_COMPARE faster={faster} pairs={PAIRS}");
-    for (mode, mut samples) in times.into_iter().enumerate() {
-        samples.sort_unstable();
-        let percentile = |p: usize| samples[(PAIRS * p).div_ceil(100) - 1].as_micros();
-        println!(
-            "LAB_COMPARE reuse={} pairs={PAIRS} p50_us={} p95_us={} max_us={}",
-            mode == 1,
-            percentile(50),
-            percentile(95),
-            percentile(100)
-        );
+    for (stage, times) in [("setup", setup), ("small", times)] {
+        let faster = times[1]
+            .iter()
+            .zip(&times[0])
+            .filter(|(new, old)| new < old)
+            .count();
+        println!("LAB_COMPARE stage={stage} initial_hold_faster={faster} pairs={PAIRS}");
+        for (mode, mut samples) in times.into_iter().enumerate() {
+            samples.sort_unstable();
+            let percentile = |p: usize| samples[(PAIRS * p).div_ceil(100) - 1].as_micros();
+            println!(
+                "LAB_COMPARE stage={stage} hold={} opens={} pairs={PAIRS} p50_us={} p95_us={} max_us={}",
+                mode == 1,
+                [2, 1][mode],
+                percentile(50),
+                percentile(95),
+                percentile(100)
+            );
+        }
     }
 }

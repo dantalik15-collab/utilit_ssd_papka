@@ -154,6 +154,38 @@ pub(super) fn discover(
     detail("verify");
     Ok((stamp, meta))
 }
+
+// A live handle prevents ID reuse but cannot prove that the name still
+// resolves to it. Recheck the parent and live metadata after arming the
+// watch, including changes made in the gap before notification coverage.
+fn confirm_initial(
+    parent: &Owned,
+    vol: u64,
+    anchors: &[Entry; 3],
+    held: [Option<Owned>; 3],
+    checkpoint: impl Fn() -> Check<()>,
+) -> Check<[Option<Owned>; 3]> {
+    #[cfg(test)]
+    if flat::REOPEN.get() {
+        assert!(held.iter().all(Option::is_none));
+        return Ok(confirm_roots(parent, vol, anchors)?.map(Some));
+    }
+    for (slot, &entry) in anchors.iter().enumerate() {
+        checkpoint()?;
+        let meta = held[slot].as_ref().ok_or("missing initial handle")?;
+        #[cfg(test)]
+        let mut detail = flat::detail(slot);
+        verify(parent, meta, NAMES[slot], true, vol, entry)?;
+        validate_directory(meta, entry, vol)?;
+        #[cfg(test)]
+        detail("confirm_held");
+    }
+    checkpoint()?;
+    Ok(held)
+}
+
+// Reopen by name at the end of a scan, on a cache hit and before retry
+// discovery. None of those operations can rely on the initial handles.
 fn confirm_roots(parent: &Owned, vol: u64, anchors: &[Entry; 3]) -> Check<[Owned; 3]> {
     let confirm = |i: usize| {
         let expected = anchors[i];
@@ -357,7 +389,7 @@ struct Session<'a> {
     root_id: [u8; 16],
     lab: Entry,
     anchors: [Entry; 3],
-    // Attribute handles from the watched confirmation, consumed once.
+    // Initial attribute handles, confirmed under observation, consumed once.
     // They never enter the size cache or the next scan attempt.
     confirmed: [Option<Owned>; 3],
     folder: Owned,
@@ -411,16 +443,17 @@ impl<'a> Session<'a> {
         let folder = for_listing(&meta)?;
         #[cfg(test)]
         flat::mark("lab");
-        let anchor = |slot| {
+        let mut held = [const { None }; 3];
+        let mut anchor = |slot| {
             checkpoint()?;
-            // Close before arming the watch, as in the original discovery.
             let (entry, handle) =
                 discover(&folder, slot, volume, pinned.map(|p| p.branches[slot]))?;
             #[cfg(test)]
-            let mut detail = flat::detail(slot);
-            drop(handle);
-            #[cfg(test)]
-            detail("close_before_watch");
+            if flat::REOPEN.get() {
+                // alpha.23 control: close each handle before the next anchor.
+                return Ok(entry);
+            }
+            held[slot] = Some(handle);
             Ok(entry)
         };
         let anchors = [anchor(0)?, anchor(1)?, anchor(2)?];
@@ -430,7 +463,10 @@ impl<'a> Session<'a> {
         let watch = Watch::start(&meta)?;
         #[cfg(test)]
         flat::mark("watch");
-        let confirmed = confirm_roots(&folder, volume, &anchors)?.map(Some);
+        let confirmed = confirm_initial(&folder, volume, &anchors, held, || {
+            checkpoint()?;
+            watch.check()
+        })?;
         #[cfg(test)]
         flat::mark("confirm");
         let s = Self {
@@ -1559,12 +1595,77 @@ mod tests {
     }
 
     #[test]
+    fn native_initial_confirmation_rejects_replacement_before_watch() {
+        let mut f = Fixture::create("beforewatch");
+        f.write(f.branch(0).join("item-before-watch.bin"), 4096);
+        let root = f.handle();
+        let lab = open(Some(&root), LAB, true).unwrap();
+        let parent = for_listing(&lab).unwrap();
+        let vol = identify(&parent, true).unwrap().VolumeSerialNumber;
+        let batch = [0, 1, 2].map(|i| discover(&parent, i, vol, None).unwrap());
+        let anchors = batch.each_ref().map(|(entry, _)| *entry);
+        let held = batch.map(|(_, meta)| Some(meta));
+        let moved = f.root.join("moved");
+        fs::rename(f.branch(0), &moved).unwrap();
+        fs::create_dir(f.branch(0)).unwrap();
+        // The replacement predates the watch. No notification may be needed
+        // to detect it. Do not reopen either directory or read a file.
+        PINNED_OPENS.set([0, 0]);
+        LISTING_OPENS.set(0);
+        ITEM_OPENS.set(0);
+        let result = confirm_initial(&parent, vol, &anchors, held, || Ok(()));
+        fs::remove_dir(f.branch(0)).unwrap();
+        fs::rename(&moved, f.branch(0)).unwrap();
+        assert_eq!(result.err(), Some("directory membership changed"));
+        assert_eq!(PINNED_OPENS.get(), [0, 0]);
+        assert_eq!(LISTING_OPENS.get(), 0);
+        assert_eq!(ITEM_OPENS.get(), 0);
+        println!("LAB_ANCHOR pre_watch_swap=rejected listings=0 files=0");
+    }
+
+    #[test]
+    fn native_initial_confirmation_checks_change_and_cancellation() {
+        let f = Fixture::create("anchorcheck");
+        let root = f.handle();
+        let lab = open(Some(&root), LAB, true).unwrap();
+        let parent = for_listing(&lab).unwrap();
+        let vol = identify(&parent, true).unwrap().VolumeSerialNumber;
+        for stop_at in [1, 2, 3, 4, 0] {
+            let batch = [0, 1, 2].map(|i| discover(&parent, i, vol, None).unwrap());
+            let mut anchors = batch.each_ref().map(|(entry, _)| *entry);
+            let held = batch.map(|(_, meta)| Some(meta));
+            let steps = std::cell::Cell::new(0);
+            let stop = AtomicBool::new(false);
+            if stop_at == 0 {
+                // Invalidate only the recorded change time, preserving ID and name.
+                anchors[2].change ^= 1;
+            }
+            LISTING_OPENS.set(0);
+            let result = confirm_initial(&parent, vol, &anchors, held, || {
+                steps.set(steps.get() + 1);
+                stop.store(steps.get() == stop_at, Ordering::Release);
+                check_cancelled(&stop)
+            });
+            if stop_at == 0 {
+                assert_eq!(result.err(), Some("directory changed during measurement"));
+            } else {
+                assert_eq!(result.err(), Some("scan cancelled"));
+                assert_eq!(steps.get(), stop_at);
+            }
+            assert_eq!(LISTING_OPENS.get(), 0);
+        }
+        println!("LAB_ANCHOR cancellations=4 changed_stamp=rejected listings=0");
+    }
+
+    #[test]
     fn native_confirmed_roots_are_single_use_and_released_on_cancel() {
         let mut f = Fixture::create("singleuse");
         let bytes = f.write(f.branch(0).join("item-root.bin"), 8192);
         let root = f.handle();
         let stop = AtomicBool::new(false);
+        PINNED_OPENS.set([0, 0]);
         let mut session = Session::start(&root, None, &stop).unwrap();
+        assert_eq!(PINNED_OPENS.get(), [1, 1]);
         assert!(session.confirmed.iter().all(Option::is_some));
         PINNED_OPENS.set([0, 0]);
         let (rows, hit) = session.read(|_, _| {}).unwrap();
