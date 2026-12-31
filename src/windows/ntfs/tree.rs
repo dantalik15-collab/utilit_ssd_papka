@@ -61,27 +61,41 @@ impl Frame {
     fn validate(&self, volume: u64) -> Check<()> {
         validate_directory(&self.handle, self.entry, volume)
     }
-    fn refill(&mut self) -> Check<bool> {
+    fn refill(&mut self, root: bool) -> Check<bool> {
         let class = if self.first {
             FileIdExtdDirectoryRestartInfo
         } else {
             FileIdExtdDirectoryInfo
         };
-        // Also clears any unused tail on a page recycled from another directory.
-        self.page.0.fill(0);
+        // Start a branch with a short, aligned suffix. The parser always
+        // drains to the end of the page, even when NTFS returns fewer names.
+        // Continue on the same handle with the full page, without restarting.
+        let compact = root && self.first;
+        #[cfg(test)]
+        let compact = compact && !flat::FULL_PAGE.get();
+        let offset = if compact { self.page.0.len() - 4096 } else { 0 };
+        let buffer = &mut self.page.0[offset..];
+        buffer.fill(0);
+        #[cfg(test)]
+        let started = (root && self.first && flat::MEASURE.get()).then(Instant::now);
         // SAFETY: this cursor owns the only enumerator on a synchronous handle.
         let result = unsafe {
             GetFileInformationByHandleEx(
                 self.handle.0,
                 class,
-                self.page.0.as_mut_ptr().cast(),
-                self.page.0.len() as u32,
+                buffer.as_mut_ptr().cast(),
+                buffer.len() as u32,
             )
         };
+        #[cfg(test)]
+        if let Some(started) = started {
+            flat::PAGE_TIME.set(Some((buffer.len(), started.elapsed())));
+            flat::MEASURE.set(false);
+        }
         match result {
             Ok(()) => {
                 self.first = false;
-                self.offset = 0;
+                self.offset = offset;
                 Ok(true)
             }
             Err(e) if e.code() == ERROR_NO_MORE_FILES.to_hresult() => Ok(false),
@@ -277,9 +291,10 @@ impl Branch {
             if frame.offset == frame.page.0.len() {
                 // Keep lookup() off the active cursor. Rewinding an ancestor's
                 // enumerator here would count entries twice.
+                let root = self.stack.len() == 1;
                 self.revalidate(s)?;
                 let frame = self.stack.last_mut().ok_or("lost cursor")?;
-                if !frame.refill()? {
+                if !frame.refill(root)? {
                     frame.validate(s.volume)?;
                     self.spare = self.stack.pop().map(|old| old.page);
                     continue;
@@ -1200,7 +1215,7 @@ mod tests {
         let entry = lookup(&root, LAB, true).unwrap();
         let attributes = open(Some(&root), LAB, true).unwrap();
         let mut frame = Frame::new(attributes, entry, 0, None);
-        assert_eq!(frame.refill(), Err(DENIED));
+        assert_eq!(frame.refill(false), Err(DENIED));
         println!("LAB_FS attributes_only listing=denied");
     }
 
@@ -1275,6 +1290,49 @@ mod tests {
         assert_eq!(snapshot.folders()[4].name(), name);
         assert_eq!(snapshot.folders()[4].total(), bytes);
         println!("LAB_FS unicode long_path=true");
+    }
+
+    #[test]
+    fn native_short_first_page_continues_without_skips_or_duplicates() {
+        let mut f = Fixture::create("pages");
+        let parent = f.branch(0);
+        let mut names = std::collections::BTreeSet::new();
+        let mut expected = 0;
+        for i in 0..180 {
+            let name = format!("{i:03}-{}.bin", "я".repeat(12 + i % 88));
+            expected += f.write(parent.join(&name), 4096 + i);
+            assert!(names.insert(name.encode_utf16().collect::<Vec<_>>()));
+        }
+        let root = f.handle();
+        let session = Session::start(&root, None, &UNINTERRUPTED).unwrap();
+        let mut branch =
+            Branch::start(&session.folder, 0, session.volume, session.anchors[0]).unwrap();
+        let cursor = &mut branch.stack[0];
+        let mut pages = 0;
+        let mut buf = [0u16; 255];
+        loop {
+            cursor.page.0.fill(0xff);
+            if !cursor.refill(true).unwrap() {
+                break;
+            }
+            assert_eq!(cursor.offset, if pages == 0 { 12288 } else { 0 });
+            pages += 1;
+            assert!(pages <= 182);
+            let mut rest = &cursor.page.0[cursor.offset..];
+            while !rest.is_empty() {
+                let (_, name) = records::next(&mut rest, &mut buf).unwrap();
+                if !matches!(name, [46] | [46, 46]) {
+                    assert!(names.remove(name));
+                }
+            }
+        }
+        assert!(pages >= 3 && names.is_empty());
+        drop(branch);
+        drop(session);
+        let (_, rows) = cold(&root, None, None, |_| {}).unwrap();
+        assert_eq!(rows[0].visited, 180);
+        assert_eq!(rows[0].size, Size::Complete(expected));
+        println!("LAB_PAGE mixed=180 pages={pages} bytes={expected}");
     }
 
     #[test]
@@ -1820,7 +1878,7 @@ mod tests {
                 let listing = for_listing(&meta).unwrap();
                 checkpoint("listing");
                 let mut cursor = Frame::new(listing, actual, 0, None);
-                assert!(cursor.refill().unwrap());
+                assert!(cursor.refill(false).unwrap());
                 checkpoint("refill");
                 if name == "meta-first" {
                     drop(meta);

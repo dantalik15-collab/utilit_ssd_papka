@@ -9,6 +9,9 @@ const COUNT: u32 = 100_000;
 // Only the isolated flat test opts in. Record instants on its scanner
 // thread and defer all formatting and printing until after the scan.
 thread_local! {
+    pub(super) static FULL_PAGE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(super) static MEASURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(super) static PAGE_TIME: std::cell::Cell<Option<(usize, Duration)>> = const { std::cell::Cell::new(None) };
     pub(super) static EXTRA_READS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static TRACE: std::cell::RefCell<Option<Vec<(&'static str, Instant)>>> =
         const { std::cell::RefCell::new(None) };
@@ -80,6 +83,7 @@ pub(super) fn run(hosted: bool) {
     for pass in ["flat_first", "flat_changed"] {
         TRACE.set(Some(Vec::with_capacity(42)));
         DETAILS.set(Some(Vec::with_capacity(64)));
+        MEASURE.set(true);
         let meter = resources::Meter::start();
         let mut outline = Builder::lab();
         let mut small_us = None;
@@ -101,6 +105,11 @@ pub(super) fn run(hosted: bool) {
         .unwrap();
         let scan_us = meter.elapsed().as_micros();
         let small_us = small_us.unwrap();
+        let (bytes, read) = PAGE_TIME.take().unwrap();
+        println!(
+            "LAB_PAGE {pass} attempt=1 request={bytes} ns={}",
+            read.as_nanos()
+        );
         assert_eq!(rows.map(|r| r.visited), [COUNT, 1, 0]);
         assert_eq!(
             rows.map(|r| r.size),
@@ -193,7 +202,8 @@ pub(super) fn run(hosted: bool) {
         drop(session);
         meter.finish(pass, 1);
     }
-    compare_start(&root, target, small);
+    compare_start(&root, target, small, false);
+    compare_start(&root, target, small, true);
     // SAFETY: restore the test thread before cleanup.
     unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END).unwrap() };
     let temp = files.dir.parent().unwrap().parent().unwrap().to_owned();
@@ -206,10 +216,11 @@ pub(super) fn run(hosted: bool) {
 
 // Same populated tree, alternating order. No application cache survives a
 // trial. Stop both variants at the first small row, before any full scan.
-fn compare_start(root: &Owned, target: Option<Volume>, small: u128) {
+fn compare_start(root: &Owned, target: Option<Volume>, small: u128, compare_page: bool) {
     const PAIRS: usize = 40;
     let mut times = [[Duration::ZERO; PAIRS]; 2];
     let mut setup = times;
+    let mut pages = times;
     let mut reads = [None; 2];
     for pair in 0..=PAIRS {
         for turn in 0..2 {
@@ -220,9 +231,11 @@ fn compare_start(root: &Owned, target: Option<Volume>, small: u128) {
             PINNED_OPENS.set([0, 0]);
             ITEM_OPENS.set(0);
             // Keep the watch, handle lifetimes and listing checks identical.
-            // Compare only the redundant observations during discovery.
+            // Change only one factor at a time.
             METADATA_READS.set(0);
-            EXTRA_READS.set(mode == 0);
+            EXTRA_READS.set(!compare_page && mode == 0);
+            FULL_PAGE.set(compare_page && mode == 0);
+            MEASURE.set(true);
             let start = Instant::now();
             let mut session = Session::start(root, target, &stop).unwrap();
             let initialized = start.elapsed();
@@ -240,32 +253,41 @@ fn compare_start(root: &Owned, target: Option<Volume>, small: u128) {
                 Some(&mut outline),
                 &mut |_| {},
             );
+            let (bytes, read) = PAGE_TIME.take().unwrap();
+            assert_eq!(bytes, if FULL_PAGE.take() { 16384 } else { 4096 });
             assert_eq!(result, Err("scan cancelled"));
             assert!(session.confirmed.iter().all(Option::is_none));
             assert_eq!(PINNED_OPENS.get()[1], 2);
             assert_eq!(ITEM_OPENS.get(), 32);
             if pair != 0 {
                 setup[mode][pair - 1] = initialized;
+                pages[mode][pair - 1] = read;
                 times[mode][pair - 1] = elapsed.unwrap();
             }
         }
     }
     let [old, new] = reads.map(Option::unwrap);
-    // Lab parent plus three branches before and after the watch.
-    assert_eq!(old - new, 7 * 3);
-    println!("LAB_ANCHOR setup_metadata_before={old} after={new} opens=2");
-    for (stage, times) in [("setup", setup), ("small", times)] {
+    let (tag, variant) = if compare_page {
+        assert_eq!(old, new);
+        ("LAB_PAGE", "compact")
+    } else {
+        // Lab parent plus three branches before and after the watch.
+        assert_eq!(old - new, 7 * 3);
+        println!("LAB_ANCHOR setup_metadata_before={old} after={new} opens=2");
+        ("LAB_COMPARE", "single_read")
+    };
+    for (stage, times) in [("setup", setup), ("listing", pages), ("small", times)] {
         let faster = times[1]
             .iter()
             .zip(&times[0])
             .filter(|(new, old)| new < old)
             .count();
-        println!("LAB_COMPARE stage={stage} single_read_faster={faster} pairs={PAIRS}");
+        println!("{tag} stage={stage} {variant}_faster={faster} pairs={PAIRS}");
         for (mode, mut samples) in times.into_iter().enumerate() {
             samples.sort_unstable();
             let percentile = |p: usize| samples[(PAIRS * p).div_ceil(100) - 1].as_micros();
             println!(
-                "LAB_COMPARE stage={stage} single_read={} pairs={PAIRS} p50_us={} p95_us={} max_us={}",
+                "{tag} stage={stage} {variant}={} pairs={PAIRS} p50_us={} p95_us={} max_us={}",
                 mode == 1,
                 percentile(50),
                 percentile(95),
