@@ -210,6 +210,9 @@ macro_rules! info {
 }
 #[path = "ntfs/cloud.rs"]
 pub mod cloud;
+#[cfg(test)]
+#[path = "ntfs/filter.rs"]
+mod filter;
 #[path = "ntfs/load.rs"]
 mod load;
 #[path = "ntfs/tree.rs"]

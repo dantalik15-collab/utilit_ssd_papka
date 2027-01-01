@@ -52,6 +52,11 @@ fn different_api_order_and_negative_monitor_coordinates() {
     l.rows.reverse();
     let cells = bind(&s, &l).unwrap();
     assert_eq!(cells.map(|r| r.top), [0, 20, 40]);
+    assert_eq!(l.row_spans(), Ok([(0, 20), (20, 40), (40, 60)]));
+    l.rows[0].name = NAMES[0].into();
+    assert!(l.row_spans().is_err());
+    l.rows.pop();
+    assert!(l.row_spans().is_err());
 }
 #[test]
 fn wrong_object_at_same_name_or_position() {

@@ -136,6 +136,7 @@ pub(super) fn fixture(root: &Owned) {
     let platform = unsafe { CfGetPlatformInfo() }.map_err(|e| e.code());
     println!("LAB_PLATFORM {platform:?}");
     if std::env::var("FOLDER_METER_CHECK_RUNNER_VOLUME").as_deref() == Ok("1") {
+        filter::observe(root).expect("checkout volume changed");
         // Observational only. A running filter need not be attached here.
         match filter_state() {
             Ok(state) => println!("LAB_CLOUD CldFlt={state}"),

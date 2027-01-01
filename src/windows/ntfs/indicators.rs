@@ -96,6 +96,7 @@ fn test_frame(level: LabLevel, order: [usize; 3]) -> (ViewFrame, Trial) {
             view: shell.view,
             rect: shell.bounds,
             viewport: shell.bounds,
+            row_spans: ui.row_spans().unwrap(),
             dpi: 96,
             cells,
         },

@@ -19,6 +19,7 @@ fn frame() -> Frame {
         rect: area,
         view: 4,
         viewport: area,
+        row_spans: [(-452, -423), (-512, -483), (-482, -453)],
         dpi: 96,
         cells: [-450, -510, -480].map(|top| Bounds {
             left: -300,
@@ -259,4 +260,50 @@ fn expiry_keeps_room_for_late_wakeups_without_spinning() {
         assert!(now >= CLOSE_AFTER && now <= CLOSE_AFTER + ms(jitter));
         assert!(now + ms(9) < MAX_AGE);
     }
+}
+
+#[test]
+fn hover_covers_row_margins_without_expanding_the_bitmap() {
+    let f = frame();
+    let plan = f.plan(70, 17).unwrap();
+    assert_eq!((plan.strip.top, plan.strip.bottom), (-510, -425));
+    for x in [-1900, -1800, -300, -1] {
+        for (top, bottom) in f.row_spans {
+            assert!(f.pointer_over_rows(x, top));
+            assert!(f.pointer_over_rows(x, bottom - 1));
+            assert!(!f.pointer_over_rows(x, bottom));
+        }
+    }
+    for x in [i32::MIN, -1901, 0, i32::MAX] {
+        assert!(!f.pointer_over_rows(x, -511));
+    }
+}
+
+#[test]
+fn invalid_or_changed_row_margins_fail_even_with_identical_cells() {
+    let f = frame();
+    for span in [
+        (-451, -451),
+        (-449, -423),
+        (-452, -426),
+        (-454, -423),
+        (-452, 401),
+    ] {
+        let mut changed = f;
+        changed.row_spans[0] = span;
+        assert!(changed.plan(70, 17).is_err());
+    }
+    let mut next = f;
+    next.row_spans[0].0 += 1;
+    assert!(next.plan(70, 17).is_ok());
+    assert!(
+        renew(
+            &f,
+            &next,
+            Duration::ZERO,
+            Duration::from_millis(50),
+            Duration::from_millis(70)
+        )
+        .is_err()
+    );
 }

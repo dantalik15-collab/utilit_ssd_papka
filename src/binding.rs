@@ -89,6 +89,27 @@ pub struct Layout {
     pub rows: Vec<Row>,
 }
 
+impl Layout {
+    /// Carry full row heights in the same fixed folder order as the cells.
+    /// UIA may return rows in a different order than their screen positions.
+    pub fn row_spans(&self) -> Check<[(i32, i32); 3]> {
+        if self.rows.len() != NAMES.len() {
+            return Err("unexpected row count");
+        }
+        let mut spans = [(0, 0); 3];
+        for (span, name) in spans.iter_mut().zip(NAMES) {
+            let r = self
+                .rows
+                .iter()
+                .find(|r| r.name == name)
+                .ok_or("lab row missing")?
+                .rect;
+            *span = (r.top, r.bottom);
+        }
+        Ok(spans)
+    }
+}
+
 pub fn bind(shell: &Shell, layout: &Layout) -> Check<[Bounds; 3]> {
     if shell.view == 0
         || !(2..=32).contains(&shell.columns)

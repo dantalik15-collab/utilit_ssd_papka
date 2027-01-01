@@ -14,6 +14,7 @@ pub struct Frame {
     pub viewport: Bounds,
     pub dpi: u32,
     pub cells: [Bounds; 3],
+    pub row_spans: [(i32, i32); 3],
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -27,6 +28,16 @@ pub struct Plan {
 }
 
 impl Frame {
+    /// The hover highlight can cover more vertical space than System.Size.
+    /// Use the full viewport width, even on the opposite side of the row.
+    pub fn pointer_over_rows(&self, x: i32, y: i32) -> bool {
+        (self.viewport.left..self.viewport.right).contains(&x)
+            && self
+                .row_spans
+                .iter()
+                .any(|&(top, bottom)| (top..bottom).contains(&y))
+    }
+
     pub fn plan(&self, text_width: i32, text_height: i32) -> Check<Plan> {
         if !(96..=480).contains(&self.dpi)
             || !self.rect.contains(self.viewport)
@@ -39,7 +50,15 @@ impl Frame {
         let mut strip = self.cells[0];
         let thickness = dip(6);
         for (i, &cell) in self.cells.iter().enumerate() {
+            let (top, bottom) = self.row_spans[i];
             if !self.viewport.contains(cell)
+                || top < self.viewport.top
+                || bottom > self.viewport.bottom
+                || top > cell.top
+                || bottom < cell.bottom
+                || self.row_spans[..i]
+                    .iter()
+                    .any(|&(a, b)| top < b && a < bottom)
                 || cell.left != strip.left
                 || cell.right != strip.right
                 || cell.bottom.saturating_sub(cell.top) < text_height.max(thickness)

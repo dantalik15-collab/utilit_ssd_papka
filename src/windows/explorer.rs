@@ -20,7 +20,7 @@ use windows::{
             },
             SystemInformation::GetWindowsDirectoryW,
             Threading::*,
-            Variant::{VARIANT, VT_ARRAY, VT_BSTR, VT_I4},
+            Variant::{VARIANT, VT_ARRAY, VT_BOOL, VT_BSTR, VT_I4},
         },
         UI::{Accessibility::*, HiDpi::*, WindowsAndMessaging::*},
     },
@@ -224,14 +224,24 @@ fn runtime_id(item: &IUIAutomationElement) -> Check<RuntimeId> {
         .map_err(|_| "cached RuntimeId")?;
     decode_id(&value)
 }
+fn explicitly_onscreen(offscreen: &VARIANT) -> bool {
+    // SAFETY: inspect the union only for an inline VT_BOOL. A provider
+    // missing this property must not look like a reported VARIANT_FALSE.
+    unsafe {
+        let inner = &offscreen.Anonymous.Anonymous;
+        inner.vt == VT_BOOL && inner.Anonymous.boolVal == VARIANT_FALSE
+    }
+}
+
 fn bounds(item: &IUIAutomationElement, pid: u32) -> Check<Bounds> {
     // SAFETY: reads only requested, cached properties on this MTA.
     unsafe {
         if item.CachedProcessId().map_err(|_| "cached PID")? as u32 != pid
-            || item
-                .CachedIsOffscreen()
-                .map_err(|_| "cached visibility")?
-                .as_bool()
+            || !explicitly_onscreen(
+                &item
+                    .GetCachedPropertyValueEx(UIA_IsOffscreenPropertyId, true)
+                    .map_err(|_| "cached visibility")?,
+            )
         {
             return Err("foreign or offscreen element");
         }
@@ -492,6 +502,7 @@ impl Reader {
             },
             view: last.view,
             viewport: last.bounds,
+            row_spans: b.row_spans()?,
             dpi,
             cells,
         })
@@ -605,6 +616,14 @@ mod tests {
             pin_process(pid, born ^ 1),
             Err("Explorer process changed")
         ));
+    }
+    #[test]
+    fn native_visibility_requires_explicit_boolean_false() {
+        assert!(explicitly_onscreen(&VARIANT::from(false)));
+        assert!(!explicitly_onscreen(&VARIANT::from(true)));
+        assert!(!explicitly_onscreen(&VARIANT::from(0i32)));
+        assert!(!explicitly_onscreen(&VARIANT::default()));
+        assert!(!explicitly_onscreen(&VARIANT::from("false")));
     }
     #[test]
     fn native_runtime_id_preserves_signed_words_and_rejects_non_arrays() {

@@ -76,6 +76,7 @@ mod tests {
             view: 2,
             rect: area,
             viewport: area,
+            row_spans: [(0, 40), (40, 80), (80, 120)],
             dpi: 96,
             cells: [0, 40, 80].map(|top| Bounds {
                 top,
@@ -201,6 +202,7 @@ mod tests {
                         view: 2,
                         rect: area,
                         viewport: area,
+                        row_spans: layout.row_spans().unwrap(),
                         dpi: 96,
                         cells,
                     };

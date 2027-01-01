@@ -247,11 +247,7 @@ fn unobstructed(frame: &Frame, layer: HWND) -> Check<()> {
             || !info.hwndCaret.is_invalid()
             || !info.hwndMenuOwner.is_invalid()
             || !info.hwndMoveSize.is_invalid()
-            || ((frame.viewport.left..frame.viewport.right).contains(&cursor.x)
-                && frame
-                    .cells
-                    .iter()
-                    .any(|c| (c.top..c.bottom).contains(&cursor.y)))
+            || frame.pointer_over_rows(cursor.x, cursor.y)
         {
             return Err("interaction or hidden window");
         }
@@ -552,6 +548,7 @@ mod tests {
                 view: 2,
                 rect: area,
                 viewport: area,
+                row_spans: [(10, 50), (50, 90), (90, 130)],
                 dpi: 96,
                 cells: [10, 50, 90].map(|top| Bounds {
                     top,
