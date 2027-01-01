@@ -56,10 +56,21 @@ pub(super) fn probe(
         verify(root, &meta, LAB, true, vol, lab)
     };
     verify_lab()?;
-    let result = classify(LAB, ask(&meta));
-    verify_lab()?;
-    if result != Outcome::NoRoot || !branches {
+    // A previous NoRoot can expire without a change of file ID. Stop on
+    // the first ambiguous response, even if it is the very last check.
+    let mut check = |name, directory: &Owned| -> Check<Outcome> {
+        let result = classify(name, ask(directory));
+        if result == Outcome::NoRoot {
+            verify_lab()?;
+        }
+        Ok(result)
+    };
+    let result = check(LAB, &meta)?;
+    if result != Outcome::NoRoot {
         return Ok(result);
+    }
+    if !branches {
+        return check(LAB, &meta);
     }
 
     let parent = for_listing(&meta)?;
@@ -68,15 +79,30 @@ pub(super) fn probe(
         verify_lab()?;
         let (entry, child) = tree::discover(&parent, slot, vol, None)?;
         verify_lab()?;
-        let result = classify(name, ask(&child));
-        verify_lab()?;
+        for (label, handle) in [(name, &child), (LAB, &meta)] {
+            let result = check(label, handle)?;
+            if result != Outcome::NoRoot {
+                return Ok(result);
+            }
+        }
         verify(&parent, &child, name, true, vol, entry)?;
+        held[slot] = Some((entry, child));
+    }
+    // Replay the fixed set on the original handles. Validate membership
+    // again after the last callback in case an earlier branch was replaced.
+    for (name, checked) in NAMES.into_iter().zip(&held) {
+        let (entry, child) = checked.as_ref().ok_or("missing branch")?;
+        verify(&parent, child, name, true, vol, *entry)?;
+        let result = check(name, child)?;
         if result != Outcome::NoRoot {
             return Ok(result);
         }
-        held[slot] = Some((entry, child));
     }
-    for (name, checked) in NAMES.into_iter().zip(held.iter()) {
+    let result = check(LAB, &meta)?;
+    if result != Outcome::NoRoot {
+        return Ok(result);
+    }
+    for (name, checked) in NAMES.into_iter().zip(&held) {
         let (entry, child) = checked.as_ref().ok_or("missing branch")?;
         verify(&parent, child, name, true, vol, *entry)?;
     }
@@ -85,10 +111,40 @@ pub(super) fn probe(
 }
 
 #[cfg(test)]
+fn filter_state() -> windows::core::Result<&'static str> {
+    use windows::Win32::System::Services::*;
+    use windows::core::{Owned as ServiceHandle, w};
+    // SAFETY: local default manager, fixed service, query-only access.
+    // The two newly returned handles have unique owners on all exit paths.
+    unsafe {
+        let manager = ServiceHandle::new(OpenSCManagerW(None, None, SC_MANAGER_CONNECT)?);
+        let filter =
+            ServiceHandle::new(OpenServiceW(*manager, w!("CldFlt"), SERVICE_QUERY_STATUS)?);
+        let mut status = SERVICE_STATUS::default();
+        QueryServiceStatus(*filter, &mut status)?;
+        Ok(match status.dwCurrentState {
+            SERVICE_RUNNING => "running",
+            SERVICE_STOPPED => "stopped",
+            _ => "other",
+        })
+    }
+}
+
+#[cfg(test)]
 pub(super) fn fixture(root: &Owned) {
     // SAFETY: no inputs. Version availability is not a verdict on this volume.
     let platform = unsafe { CfGetPlatformInfo() }.map_err(|e| e.code());
     println!("LAB_PLATFORM {platform:?}");
+    if std::env::var("FOLDER_METER_CHECK_RUNNER_VOLUME").as_deref() == Ok("1") {
+        // Observational only. A running filter need not be attached here.
+        match filter_state() {
+            Ok(state) => println!("LAB_CLOUD CldFlt={state}"),
+            Err(e) if e.code() == ERROR_SERVICE_DOES_NOT_EXIST.to_hresult() => {
+                println!("LAB_CLOUD CldFlt=absent")
+            }
+            Err(e) => println!("LAB_CLOUD CldFlt=unknown hr=0x{:08X}", e.code().0),
+        }
+    }
     let result = probe(root, None, false, query);
     println!("LAB_SYNC fixture {result:?}");
     if let Ok(Outcome::Unknown(_, hr)) = result {

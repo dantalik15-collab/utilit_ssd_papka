@@ -1037,7 +1037,8 @@ mod tests {
         let mut f = Fixture::create("cloudchecks");
         f.write(f.branch(0).join("item-private.bin"), 4096);
         let root = f.handle();
-        let names = [LAB, NAMES[0], NAMES[1], NAMES[2]];
+        let [a, b, c] = NAMES;
+        let names = [LAB, a, LAB, b, LAB, c, LAB, a, b, c, LAB];
         let hr = ERROR_INVALID_FUNCTION.to_hresult();
         for (index, name) in names.into_iter().enumerate() {
             for unknown in [false, true] {
@@ -1074,11 +1075,56 @@ mod tests {
                 not_sync_root()
             });
             assert_eq!(result, Ok(NoRoot));
-            assert_eq!(count, if branches { 4 } else { 1 });
+            assert_eq!(count, if branches { names.len() } else { 2 });
             assert_eq!(LISTING_OPENS.get(), u32::from(branches));
             assert_eq!(ITEM_OPENS.get(), 0);
         }
-        println!("LAB_CLOUD simulated_stops=8 child_listings=0 file_opens=0");
+        println!("LAB_CLOUD simulated_stops=22 child_listings=0 file_opens=0");
+    }
+
+    #[test]
+    fn native_cloud_diagnostic_rechecks_same_handles_and_root_only() {
+        use cloud::Outcome::*;
+        let f = Fixture::create("cloudrepeat");
+        let root = f.handle();
+        for unknown in [false, true] {
+            LISTING_OPENS.set(0);
+            let mut first = None;
+            let hr = ERROR_ACCESS_DENIED.to_hresult();
+            let result = cloud::probe(&root, None, false, |h| {
+                if let Some(handle) = first {
+                    assert_eq!(h.0, handle);
+                    if unknown { Err(hr.into()) } else { Ok(()) }
+                } else {
+                    first = Some(h.0);
+                    not_sync_root()
+                }
+            });
+            assert_eq!(
+                result,
+                Ok(if unknown {
+                    Unknown(LAB, hr.0)
+                } else {
+                    SyncRoot(LAB)
+                })
+            );
+            assert_eq!(LISTING_OPENS.get(), 0);
+        }
+        let mut handles = Vec::new();
+        let result = cloud::probe(&root, None, true, |h| {
+            handles.push(h.0);
+            not_sync_root()
+        });
+        assert_eq!(result, Ok(NoRoot));
+        let [lab, a, _, b, _, c, ..] = handles[..] else {
+            panic!("missing query")
+        };
+        assert_eq!(handles, [lab, a, lab, b, lab, c, lab, a, b, c, lab]);
+        let unique = [lab, a, b, c];
+        for (i, h) in unique.iter().enumerate() {
+            assert!(!unique[..i].contains(h));
+        }
+        println!("LAB_CLOUD rechecked_handles=4 root_only_stops=2");
     }
 
     #[test]
@@ -1090,13 +1136,13 @@ mod tests {
         let mut calls = 0;
         let result = cloud::probe(&root, None, true, |_| {
             calls += 1;
-            if calls == 4 {
+            if calls == 11 {
                 fs::rename(&original, &moved).unwrap();
                 fs::create_dir(&original).unwrap();
             }
             not_sync_root()
         });
-        assert_eq!(calls, 4);
+        assert_eq!(calls, 11);
         fs::remove_dir(&original).unwrap();
         fs::rename(&moved, &original).unwrap();
         assert_eq!(result, Err("directory membership changed"));
