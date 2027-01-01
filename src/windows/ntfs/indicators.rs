@@ -398,6 +398,7 @@ fn native_private_pipe_delivers_only_a_complete_nested_snapshot() {
     match helper::role() {
         Role::Supervisor => return helper::supervise(),
         Role::Controller => (),
+        Role::OwnerExit => helper::leave_stalled_renderer(),
         Role::Stall => {
             helper::check_policy();
             std::io::stderr().write_all(&[1]).unwrap();
@@ -489,13 +490,10 @@ fn native_private_pipe_delivers_only_a_complete_nested_snapshot() {
         log.contains("LAB_PIPE_RENDERED") && !log.contains("LAB_PIPE_CLOSED"),
         "{log}"
     );
-    // The following owner-exit test deliberately skips destructors.
-    // Finish the ordinary fixture teardown while we can still check it.
+    // Verify cleanup before signalling success to the supervisor.
     drop(root);
     f.close_and_check();
     println!(
         "LAB_PIPE request={REQUEST} response={RESPONSE} frames=1 duplicate=0 empty=closed partial=closed"
     );
-    std::io::stdout().flush().unwrap();
-    helper::leave_stalled_renderer()
 }

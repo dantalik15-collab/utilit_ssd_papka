@@ -39,6 +39,7 @@ const STOP_MS: u32 = 3000;
 pub enum Role {
     Supervisor,
     Controller,
+    OwnerExit,
     Render,
     Stall,
 }
@@ -58,7 +59,8 @@ pub fn role() -> Role {
     ) {
         (Ok("paint"), Err(_)) => Role::Render,
         (Ok("stall"), Err(_)) => Role::Stall,
-        (Err(_), Ok("1")) => Role::Controller,
+        (Err(_), Ok("snapshot")) => Role::Controller,
+        (Err(_), Ok("owner-exit")) => Role::OwnerExit,
         _ => panic!("invalid test role"),
     }
 }
@@ -97,7 +99,7 @@ fn stdio_pipe() -> (File, File) {
 }
 
 pub fn launch(stall: bool) -> Renderer {
-    assert!(matches!(role(), Role::Controller));
+    assert!(matches!(role(), Role::Controller | Role::OwnerExit));
     let image = std::env::current_exe().unwrap();
     assert!(image.is_absolute());
     let mut path: Vec<u16> = image.as_os_str().encode_wide().collect();
@@ -369,7 +371,8 @@ pub fn recover_stalled() -> (Supervisor, Ticket) {
     assert!(!guard.accepts(first, now));
     assert!(!guard.exited(first, now, false));
     assert!(guard.accepts(fresh, now));
-    println!(
+    // Exercise the NTFS diagnostic stream even on a quiet test volume.
+    eprintln!(
         "LAB_RECOVERY stall_ms={} grace_ms={} close_us={close_us} retry_ms={} peer_alive=1 stale=0",
         (stopped - started).as_millis(),
         (closing - stopped).as_millis(),
@@ -418,16 +421,33 @@ pub fn leave_stalled_renderer() -> ! {
     std::process::exit(73)
 }
 
-pub fn supervise() {
-    let mut owner = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", CASE, "--nocapture", "--test-threads=1"])
+fn controller(mode: &str) -> Command {
+    let mut cmd = Command::new(std::env::current_exe().unwrap());
+    cmd.args(["--exact", CASE, "--nocapture", "--test-threads=1"])
         .env_remove(WORKER)
-        .env(OWNER, "1")
+        .env(OWNER, mode);
+    cmd
+}
+
+pub fn supervise() {
+    // The scan may write legitimate NTFS diagnostics to stderr. Keep its
+    // process and streams separate from the binary owner-exit handshake.
+    let mut snapshot = controller("snapshot").stdin(Stdio::null()).spawn().unwrap();
+    // SAFETY: this is the original handle of our test controller.
+    let state = unsafe { WaitForSingleObject(HANDLE(snapshot.as_raw_handle()), 30_000) };
+    if state != WAIT_OBJECT_0 {
+        // Only this test process, identified by its retained Child handle.
+        let _ = snapshot.kill();
+        panic!("snapshot controller did not finish: {state:?}");
+    }
+    assert!(snapshot.wait().unwrap().success());
+
+    let mut owner = controller("owner-exit")
         .stdin(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let ready = receive::<8>(owner.stderr.take().unwrap(), 30).expect("owner handshake");
+    let ready = receive::<8>(owner.stderr.take().unwrap(), 10).expect("owner handshake");
     assert_eq!(&ready[..4], b"JOB1", "controller failed, {ready:?}");
     let pid = u32::from_le_bytes(ready[4..].try_into().unwrap());
     // SAFETY: the owner still holds the original handle and is waiting for
