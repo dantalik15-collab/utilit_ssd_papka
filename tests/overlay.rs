@@ -307,3 +307,52 @@ fn invalid_or_changed_row_margins_fail_even_with_identical_cells() {
         .is_err()
     );
 }
+
+#[test]
+fn layer_rejects_late_confirmation_even_when_latest_measurement_is_fresh() {
+    use folder_meter::overlay::{CLOSE_AFTER, renew_layer};
+    let f = frame();
+    let ms = Duration::from_millis;
+    for age in 0..=500 {
+        let reply = renew_layer(&f, &f, ms(5), ms(6), ms(5 + age));
+        assert_eq!(reply == Ok(true), age > 0 && ms(age) < CLOSE_AFTER);
+    }
+    assert_eq!(renew_layer(&f, &f, ms(5700), ms(5998), ms(6000)), Ok(false));
+    assert!(renew_layer(&f, &f, ms(5), ms(4), ms(7)).is_err());
+    assert!(renew_layer(&f, &f, ms(5), ms(9), ms(8)).is_err());
+}
+
+#[test]
+fn identical_cells_do_not_transfer_the_layer_to_another_window() {
+    use folder_meter::overlay::renew_layer;
+    let f = frame();
+    let ms = Duration::from_millis;
+    for next in [
+        Frame { window: 10, ..f },
+        Frame { pid: 10, ..f },
+        Frame { born: 10, ..f },
+        Frame { view: 10, ..f },
+        Frame { dpi: 120, ..f },
+        Frame {
+            level: folder_meter::lab::LabLevel::new(1).unwrap(),
+            ..f
+        },
+        Frame {
+            rect: Bounds {
+                right: 100,
+                ..f.rect
+            },
+            ..f
+        },
+        Frame {
+            viewport: Bounds {
+                right: -1,
+                ..f.viewport
+            },
+            ..f
+        },
+    ] {
+        assert_eq!(next.cells, f.cells);
+        assert!(renew_layer(&f, &next, ms(0), ms(30), ms(40)).is_err());
+    }
+}

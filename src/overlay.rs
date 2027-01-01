@@ -143,3 +143,20 @@ pub fn next_wait(now: Duration, last: Duration, refresh: Option<Duration>) -> Ch
     }
     Ok(wait as u32)
 }
+
+/// Shared by the disposable popup and the off-screen delivery test. A new
+/// measurement never extends the original geometry deadline. False means
+/// the six-second trial ended normally, so the caller must discard the frame.
+pub fn renew_layer(
+    previous: &Frame,
+    next: &Frame,
+    old_start: Duration,
+    new_start: Duration,
+    now: Duration,
+) -> Check<bool> {
+    if next_wait(now, old_start, None)? == 0 {
+        return Ok(false);
+    }
+    renew(previous, next, old_start, new_start, now)?;
+    Ok(true)
+}

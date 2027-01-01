@@ -84,24 +84,24 @@ fn test_frame(level: LabLevel, order: [usize; 3]) -> (ViewFrame, Trial) {
     let (mut shell, ui) = layout(order);
     shell.level = level;
     let mut trial = Trial::default();
-    let cells = trial
-        .accept(shell.clone(), &shell, ui.clone(), &ui, Duration::ZERO)
-        .unwrap();
-    (
-        ViewFrame {
-            level,
-            window: 1,
-            pid: 1,
-            born: 1,
-            view: shell.view,
-            rect: shell.bounds,
-            viewport: shell.bounds,
-            row_spans: ui.row_spans().unwrap(),
-            dpi: 96,
-            cells,
-        },
-        trial,
-    )
+    let frame = observe(&mut trial, shell, ui, Duration::ZERO).unwrap();
+    (frame, trial)
+}
+
+fn observe(trial: &mut Trial, shell: Shell, ui: Layout, elapsed: Duration) -> Check<ViewFrame> {
+    let cells = trial.accept(shell.clone(), &shell, ui.clone(), &ui, elapsed)?;
+    Ok(ViewFrame {
+        level: shell.level,
+        window: 1,
+        pid: 1,
+        born: 1,
+        view: shell.view,
+        rect: shell.bounds,
+        viewport: shell.bounds,
+        row_spans: ui.row_spans()?,
+        dpi: 96,
+        cells,
+    })
 }
 
 fn check_pixels(pixels: &[u32], p: Plan, order: [usize; 3], light: bool, widths: [usize; 3]) {
@@ -387,8 +387,94 @@ fn nested_prepared_frame_does_not_escape_after_watch_or_object_change() {
     );
 }
 
+// A second modeled Shell/UIA observation of the same view. The renderer
+// never inspects Explorer. Both checks use the same persistent Trial.
+fn confirm_view(
+    inbox: &mut folder_meter::lab::delivery::Inbox,
+    trial: &mut Trial,
+    frame: &ViewFrame,
+    shell: Shell,
+    ui: Layout,
+    capture: Instant,
+    start: Duration,
+) -> Check<()> {
+    let elapsed = capture.elapsed().saturating_sub(start);
+    let result = observe(trial, shell, ui, elapsed).and_then(|next| {
+        if !folder_meter::overlay::renew_layer(
+            frame,
+            &next,
+            Duration::ZERO,
+            start,
+            capture.elapsed(),
+        )? {
+            return Err("view check expired");
+        }
+        Ok(())
+    });
+    if result.is_err() {
+        inbox.cancel();
+    }
+    result
+}
+
+#[test]
+fn native_approval_cannot_restore_an_invalidated_view() {
+    use folder_meter::lab::delivery::Inbox;
+    let mut f = Fixture::create("approved-view");
+    f.write(f.branch(0).join("initial.bin"), 4096);
+    let root = f.handle();
+    let level = LabLevel::ROOT;
+    let mut builder = Builder::lab();
+    let (session, rows) = cold(&root, None, Some(&mut builder), |_| {}).unwrap();
+    let snapshot = builder.finish(rows).unwrap();
+    let clock = Instant::now();
+    let mut inbox = Inbox::new(1).unwrap();
+    let request = inbox.begin(level, clock).unwrap();
+    let message = request.reply(&snapshot).unwrap();
+    let prepared = inbox.stage(&message, Instant::now()).unwrap().unwrap();
+    let order = ORDERS[0];
+    let capture = Instant::now();
+    let (frame, mut trial) = test_frame(level, order);
+    crate::raster::paint(
+        &frame,
+        false,
+        IndicatorSource::Delivered(&prepared),
+        |_, _, _| {
+            let approval = session.finish(request.approval(&message, &prepared.receipt()?)?)?;
+            let (shell, mut ui) = layout(order);
+            let restored = ui.clone();
+            ui.rows[1].sizes[0].id = RuntimeId::new(&[4, 99])?;
+            let mut check = |trial: &mut Trial, ui| {
+                confirm_view(
+                    &mut inbox,
+                    trial,
+                    &frame,
+                    shell.clone(),
+                    ui,
+                    capture,
+                    capture.elapsed(),
+                )
+            };
+            assert_eq!(
+                check(&mut trial, ui),
+                Err("layout changed between confirmations")
+            );
+            assert_eq!(check(&mut trial, restored), Err("view revoked"));
+            assert_eq!(
+                inbox.commit(&prepared, &approval, level, Instant::now()),
+                Err("no current request")
+            );
+            Ok(())
+        },
+    )
+    .unwrap();
+    drop(root);
+    f.close_and_check();
+    println!("LAB_VIEW_COMMIT same_cells=true replaced=blocked restored=blocked approval=revoked");
+}
+
 // The renderer runs in a second copy of this test binary. Its private
-// redirected stderr carries one request; stdin carries one response.
+// pipes carry a request, totals, a receipt and the final approval.
 // Neither the release CLI nor Explorer accepts pipe data.
 #[test]
 fn native_private_pipe_delivers_only_a_complete_nested_snapshot() {
@@ -423,7 +509,8 @@ fn native_private_pipe_delivers_only_a_complete_nested_snapshot() {
             }
             let prepared = inbox.stage(&message, Instant::now()).unwrap().unwrap();
             let order = [1, 2, 0];
-            let (frame, _) = test_frame(level, order);
+            let capture = Instant::now();
+            let (frame, mut trial) = test_frame(level, order);
             let mut committed = false;
             crate::raster::paint(
                 &frame,
@@ -440,9 +527,17 @@ fn native_private_pipe_delivers_only_a_complete_nested_snapshot() {
                     } else if input.read(&mut [0]).unwrap() != 0 {
                         inbox.cancel();
                     } else {
-                        committed = inbox
-                            .commit(&prepared, &approval, frame.level, Instant::now())
-                            .is_ok();
+                        // A fresh numeric approval cannot renew old coordinates.
+                        let start = capture.elapsed();
+                        let (mut shell, ui) = layout(order);
+                        shell.level = level;
+                        if confirm_view(&mut inbox, &mut trial, &frame, shell, ui, capture, start)
+                            .is_ok()
+                        {
+                            committed = inbox
+                                .commit(&prepared, &approval, frame.level, Instant::now())
+                                .is_ok();
+                        }
                     }
                     Ok(())
                 },

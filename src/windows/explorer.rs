@@ -147,15 +147,24 @@ fn foreground(level: LabLevel) -> Check<(Target, Owned)> {
         if !path.eq_ignore_ascii_case(&format!(r"{dir}\explorer.exe")) {
             return Err("unexpected process image");
         }
-        let n = GetWindowTextW(h, &mut buf) as usize;
-        let title = String::from_utf16(&buf[..n]).map_err(|_| "caption")?;
-        if !level.title_matches(&title) {
-            return Err("lab title required");
-        }
         let mut bounds = RECT::default();
         GetWindowRect(h, &mut bounds).map_err(|_| "window bounds")?;
         if logon(process.0)? != logon(GetCurrentProcess())? {
             return Err("different logon or session");
+        }
+        // Recheck the window owner after image and logon checks, before
+        // asking for a caption. A handle may disappear or be recycled.
+        let mut current_pid = 0;
+        if GetForegroundWindow() != h
+            || GetWindowThreadProcessId(h, Some(&mut current_pid)) == 0
+            || current_pid != pid
+        {
+            return Err("foreground owner changed");
+        }
+        let n = GetWindowTextW(h, &mut buf) as usize;
+        let title = String::from_utf16(&buf[..n]).map_err(|_| "caption")?;
+        if !level.title_matches(&title) {
+            return Err("lab title required");
         }
         let born = created(process.0)?;
         Ok((
@@ -357,6 +366,8 @@ pub struct Reader {
     shell: shell::Worker,
     device: Option<volume::Volume>,
     trial: binding::Trial,
+    // Preserve the exact pre-subscription target until the first capture.
+    initial: Option<(Target, Owned)>,
     // Struct fields drop in declaration order. Release all COM objects first.
     _guard: Apartment,
 }
@@ -392,9 +403,17 @@ impl Reader {
             shell: shell::Worker::new(level)?,
             device: None,
             trial: binding::Trial::default(),
+            initial: None,
             _guard,
         })
     }
+    pub fn for_overlay(level: LabLevel) -> Check<(Self, u32, u64)> {
+        let mut reader = Self::new(level)?;
+        let (target, process) = foreground(level)?;
+        reader.initial = Some((target, process));
+        Ok((reader, target.pid, target.born))
+    }
+
     fn snapshot(&mut self, shell: &binding::Shell, pid: u32) -> Check<Layout> {
         // SAFETY: scoped to the visible Shell view; no desktop search, live
         // element references, input actions or calls to file handlers.
@@ -447,7 +466,10 @@ impl Reader {
 
     pub fn capture(&mut self, overlay: bool) -> Check<folder_meter::overlay::Frame> {
         let started = Instant::now();
-        let (initial, _process) = foreground(self.level)?;
+        let (initial, _process) = match self.initial.take() {
+            Some(original) => original,
+            None => foreground(self.level)?,
+        };
         let target = match self.device {
             Some(original) => {
                 volume::verify(original)?;

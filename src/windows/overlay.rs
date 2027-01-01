@@ -9,7 +9,7 @@ use crate::{
 use folder_meter::{
     binding::{Bounds, MAX_AGE},
     lab::LabLevel,
-    overlay::{CLOSE_AFTER, Frame, next_wait, refresh_after, renew},
+    overlay::{CLOSE_AFTER, Frame, next_wait, refresh_after, renew_layer},
 };
 use std::{
     os::windows::io::{AsRawHandle, OwnedHandle},
@@ -90,6 +90,16 @@ impl<'a> Layer<'a> {
             Trial::Show { .. } => {}
         }
         Ok(Step::Wait)
+    }
+
+    fn validate(&self, strip: Bounds, frame: &Frame, process: &common::Owned) -> Check<()> {
+        // SAFETY: this thread owns the layer throughout the check.
+        if bounds(self.hwnd)? != strip || unsafe { GetDpiForWindow(self.hwnd) } != frame.dpi {
+            return Err("popup moved");
+        }
+        unobstructed(frame, self.hwnd)?;
+        pump(self.confirmed_start)?;
+        process_alive(process)
     }
 
     fn register() -> Check<HINSTANCE> {
@@ -299,7 +309,7 @@ fn unobstructed(frame: &Frame, layer: HWND) -> Check<()> {
 }
 
 #[cfg(test)]
-use windows::Win32::System::Threading::CreateEventW;
+use windows::Win32::System::Threading::{CreateEventW, ResetEvent};
 
 fn wait_for_activity(process: &common::Owned, ready: &OwnedHandle, wait: u32) -> Check<()> {
     // Put process exit first so it takes precedence over a simultaneous reply.
@@ -461,6 +471,41 @@ pub fn run(mode: Trial, level: LabLevel) -> Check<()> {
     }
     result
 }
+// The initial capture has the same deadline and invalidation rules as
+// renewals. A queued answer must not win over an exit or a delivered event.
+fn initial_frame(
+    clock: Instant,
+    process: &common::Owned,
+    ready: &OwnedHandle,
+    result: &mpsc::Receiver<Check<Frame>>,
+) -> Check<Frame> {
+    loop {
+        pump(clock)?;
+        match result.try_recv() {
+            Ok(reply) => {
+                pump(clock)?;
+                process_alive(process)?;
+                return reply;
+            }
+            Err(mpsc::TryRecvError::Disconnected) => return Err("capture worker stopped"),
+            Err(mpsc::TryRecvError::Empty) => {}
+        }
+        let wait = next_wait(clock.elapsed(), Duration::ZERO, None)?;
+        if wait == 0 {
+            return Err("initial capture expired");
+        }
+        wait_for_activity(process, ready, wait)?;
+    }
+}
+
+fn process_alive(process: &common::Owned) -> Check<()> {
+    // SAFETY: the retained process object is queried without blocking.
+    if unsafe { WaitForSingleObject(process.0, 0) } != WAIT_TIMEOUT {
+        return Err("Explorer process ended");
+    }
+    Ok(())
+}
+
 fn trial(mode: Trial, level: LabLevel, timing: &mut Timing) -> Check<()> {
     common::ordinary_user()?;
     if mode == Trial::CheckView {
@@ -470,33 +515,35 @@ fn trial(mode: Trial, level: LabLevel, timing: &mut Timing) -> Check<()> {
         .map_err(|_| "DPI")?;
     normal_contrast()?;
     let clock = Instant::now();
+    let (identified, target) = mpsc::sync_channel(1);
     let (request, work) = mpsc::sync_channel::<()>(1);
     let (answer, result) = mpsc::sync_channel(1);
     let ready = reply_event()?;
     let wake = Arc::clone(&ready);
     std::thread::Builder::new()
         .spawn(move || {
-            let mut reader = match explorer::Reader::new(level) {
-                Ok(reader) => reader,
+            let (mut reader, pid, born) = match explorer::Reader::for_overlay(level) {
+                Ok(ready) => ready,
                 Err(reason) => {
-                    let _ = answer.send(Err(reason));
+                    let _ = identified.send(Err(reason));
                     return;
                 }
             };
-            let mut first = true;
+            if identified.send(Ok((pid, born))).is_err() {
+                return;
+            }
+            // No Shell/UIA reads until the window thread has installed both hooks.
             while work.recv().is_ok() {
                 let reply = reader.capture(true);
                 let failed = reply.is_err();
                 if answer.send(reply).is_err() {
                     break;
                 }
-                // The initial response is received directly before layer creation.
                 // SAFETY: this Arc keeps the event alive even after a timeout.
-                if !first && unsafe { SetEvent(HANDLE(wake.as_raw_handle())) }.is_err() {
+                if unsafe { SetEvent(HANDLE(wake.as_raw_handle())) }.is_err() {
                     STALE.store(true, Ordering::Release);
                     break;
                 }
-                first = false;
                 if failed {
                     break;
                 }
@@ -504,18 +551,20 @@ fn trial(mode: Trial, level: LabLevel, timing: &mut Timing) -> Check<()> {
         })
         .map_err(|_| "capture worker")?;
 
-    request.try_send(()).map_err(|_| "initial request")?;
-    let frame = result
+    let (pid, born) = target
         .recv_timeout(CLOSE_AFTER.saturating_sub(clock.elapsed()))
-        .map_err(|_| "initial capture timeout or failure")??;
-    let initial = clock.elapsed();
-    timing.initial = Some((initial, frame.dpi));
-    if initial >= CLOSE_AFTER {
-        return Err("initial capture expired");
+        .map_err(|_| "target timeout or failure")??;
+    pump(clock)?;
+    let process = explorer::pin_process(pid, born)?;
+    let _system = Events::watch(pid, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND)?;
+    let _objects = Events::watch(pid, EVENT_OBJECT_CREATE, EVENT_OBJECT_CONTENTSCROLLED)?;
+    pump(clock)?;
+    request.try_send(()).map_err(|_| "initial request")?;
+    let frame = initial_frame(clock, &process, &ready, &result)?;
+    if (frame.pid, frame.born) != (pid, born) {
+        return Err("initial process changed");
     }
-    let process = explorer::pin_process(frame.pid, frame.born)?;
-    let _system = Events::watch(frame.pid, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND)?;
-    let _objects = Events::watch(frame.pid, EVENT_OBJECT_CREATE, EVENT_OBJECT_CONTENTSCROLLED)?;
+    timing.initial = Some((clock.elapsed(), frame.dpi));
     let mut window = Layer::new(Layer::register()?, clock, &mut timing.closed)?;
     let strip = layer::prepare(
         window.hwnd,
@@ -539,10 +588,9 @@ fn trial(mode: Trial, level: LabLevel, timing: &mut Timing) -> Check<()> {
             Ok(reply) => {
                 let start = pending.take().ok_or("unexpected reply")?;
                 let delivered = clock.elapsed();
-                if next_wait(delivered, last, None)? == 0 {
+                if !renew_layer(&frame, &reply?, last, start, delivered)? {
                     break;
                 }
-                renew(&frame, &reply?, last, start, delivered)?;
                 let elapsed = delivered - start;
                 timing.confirmed += 1;
                 timing.slowest = timing.slowest.max(elapsed);
@@ -554,15 +602,7 @@ fn trial(mode: Trial, level: LabLevel, timing: &mut Timing) -> Check<()> {
             Err(mpsc::TryRecvError::Disconnected) => return Err("capture worker stopped"),
             Err(mpsc::TryRecvError::Empty) => {}
         }
-        if bounds(window.hwnd)? != strip || unsafe { GetDpiForWindow(window.hwnd) } != frame.dpi {
-            return Err("popup moved");
-        }
-        unobstructed(&frame, window.hwnd)?;
-        pump(window.confirmed_start)?;
-        // SAFETY: never block on Explorer, even on the first frame.
-        if unsafe { WaitForSingleObject(process.0, 0) } != WAIT_TIMEOUT {
-            return Err("Explorer process ended");
-        }
+        window.validate(strip, &frame, &process)?;
         let step = window.step(
             mode,
             timing.confirmed,
@@ -590,9 +630,10 @@ fn trial(mode: Trial, level: LabLevel, timing: &mut Timing) -> Check<()> {
             }
             .map_err(|_| "show layer")?;
             timing.first_show = Some(clock.elapsed());
-            // Showing the popup can synchronously dispatch messages. Check
-            // them before waiting, even if the worker has not responded.
+            // Showing may dispatch messages and change z-order. Recheck
+            // immediately instead of waiting one tick with the popup visible.
             pump(window.confirmed_start)?;
+            window.validate(strip, &frame, &process)?;
         }
         let wait = next_wait(clock.elapsed(), last, pending.is_none().then_some(interval))?;
         if wait == 0 {
@@ -732,6 +773,27 @@ mod tests {
                 assert_eq!(layer.step(mode, 2, false, true), Ok(Step::Wait));
             }
             assert!(!IsWindowVisible(h).as_bool());
+            // Race a queued initial answer with a window message, an exited
+            // process, and expiry. Never access or activate a foreign HWND.
+            let (send, receive) = mpsc::sync_channel(1);
+            let alive = common::Owned(CreateEventW(None, true, false, None).unwrap());
+            let wake = reply_event().unwrap();
+            let read = |start| initial_frame(start, &alive, &wake, &receive);
+            send.try_send(Ok(f)).unwrap();
+            PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0)).unwrap();
+            assert_eq!(read(Instant::now()), Err("view invalidated"));
+            assert!(STALE.swap(false, Ordering::AcqRel));
+            assert_eq!(read(Instant::now() - CLOSE_AFTER), Err("geometry expired"));
+            SetEvent(alive.0).unwrap();
+            assert_eq!(read(Instant::now()), Err("Explorer process ended"));
+            ResetEvent(alive.0).unwrap();
+            send.try_send(Ok(f)).unwrap();
+            assert_eq!(read(Instant::now()), Ok(f));
+            drop(send);
+            assert_eq!(read(Instant::now()), Err("capture worker stopped"));
+            println!(
+                "LAB_INITIAL queued_close=blocked expired=blocked exit=blocked fresh=ok disconnected=blocked"
+            );
             // Reuse the hidden test window for independent invalidations.
             // In production a trial ends permanently on the first signal.
             PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0)).unwrap();
