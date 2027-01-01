@@ -254,12 +254,17 @@ pub fn check_policy() {
 fn receive<const N: usize>(
     mut pipe: impl Read + Send + 'static,
     seconds: u64,
+    last: bool,
 ) -> io::Result<[u8; N]> {
     let (tx, rx) = mpsc::sync_channel(1);
     std::thread::spawn(move || {
         let mut packet = [0; N];
         let result = pipe.read_exact(&mut packet).map(|_| packet);
         let _ = tx.send(result);
+        // An early drain would steal the receipt from the next bounded read.
+        if !last {
+            return;
+        }
         let mut diagnostics = Vec::new();
         let _ = pipe.take(4096).read_to_end(&mut diagnostics);
         if !diagnostics.is_empty() {
@@ -271,8 +276,13 @@ fn receive<const N: usize>(
 }
 
 impl Renderer {
+    pub fn prepare<const N: usize>(&mut self, message: &[u8; N]) -> [u8; N] {
+        self.input.write_all(message).unwrap();
+        receive(self.requests.try_clone().unwrap(), 3, true).expect("missing raster receipt")
+    }
+
     pub fn packet<const N: usize>(&self) -> [u8; N] {
-        receive(self.requests.try_clone().unwrap(), 10).unwrap_or_else(|e| {
+        receive(self.requests.try_clone().unwrap(), 10, false).unwrap_or_else(|e| {
             let mut code = 0;
             // SAFETY: both handles are held for the duration of this query.
             unsafe {
@@ -470,7 +480,7 @@ pub fn supervise() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let ready = receive::<8>(owner.stderr.take().unwrap(), 10).expect("owner handshake");
+    let ready = receive::<8>(owner.stderr.take().unwrap(), 10, true).expect("owner handshake");
     assert_eq!(&ready[..4], b"JOB1", "controller failed, {ready:?}");
     let pid = u32::from_le_bytes(ready[4..].try_into().unwrap());
     // Simulate a fresh app checking both roles from a separate process.

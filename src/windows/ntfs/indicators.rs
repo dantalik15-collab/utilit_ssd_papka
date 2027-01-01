@@ -421,24 +421,39 @@ fn native_private_pipe_delivers_only_a_complete_nested_snapshot() {
                 println!("LAB_PIPE_CLOSED");
                 return;
             }
-            assert_eq!(input.read(&mut [0]).unwrap(), 0);
             let prepared = inbox.stage(&message, Instant::now()).unwrap().unwrap();
             let order = [1, 2, 0];
             let (frame, _) = test_frame(level, order);
+            let mut committed = false;
             crate::raster::paint(
                 &frame,
                 false,
                 IndicatorSource::Delivered(&prepared),
                 |_, plan, pixels| {
-                    inbox.commit(&prepared, frame.level, Instant::now())?;
                     check_pixels(pixels, plan, order, false, [28, 0, 84]);
+                    // Only this isolated test renderer waits. No window is shown.
+                    std::io::stderr().write_all(&prepared.receipt()?).unwrap();
+                    let mut approval = [0; RESPONSE];
+                    if let Err(e) = input.read_exact(&mut approval) {
+                        assert_eq!(e.kind(), std::io::ErrorKind::UnexpectedEof);
+                        inbox.cancel();
+                    } else if input.read(&mut [0]).unwrap() != 0 {
+                        inbox.cancel();
+                    } else {
+                        committed = inbox
+                            .commit(&prepared, &approval, frame.level, Instant::now())
+                            .is_ok();
+                    }
                     Ok(())
                 },
             )
             .unwrap();
-            assert!(inbox.stage(&message, Instant::now()).unwrap().is_none());
-            assert!(inbox.commit(&prepared, level, Instant::now()).is_err());
-            println!("LAB_PIPE_RENDERED");
+            if committed {
+                assert!(inbox.stage(&message, Instant::now()).unwrap().is_none());
+                println!("LAB_PIPE_RENDERED");
+            } else {
+                println!("LAB_PIPE_REVOKED");
+            }
             return;
         }
     }
@@ -476,25 +491,111 @@ fn native_private_pipe_delivers_only_a_complete_nested_snapshot() {
     assert_eq!(three, 3 * one);
     let root = f.handle();
     let (mut guard, ticket) = helper::recover_stalled();
-    let (child, request) = start();
-    let mut builder = Builder::lab();
-    let (session, rows) = cold(&root, None, Some(&mut builder), |_| {}).unwrap();
-    let Some(Outcome::Full(snapshot)) = finish_scan(session, rows, Some(builder)).unwrap() else {
-        panic!("missing full report");
-    };
-    let response = request.reply(&snapshot).unwrap();
-    assert!(guard.accepts(ticket, helper::active_time()));
-    let log = helper::finish(child, &response);
-    assert!(guard.accepts(ticket, helper::active_time()));
-    assert!(guard.exited(ticket, helper::active_time(), true));
-    assert!(
-        log.contains("LAB_PIPE_RENDERED") && !log.contains("LAB_PIPE_CLOSED"),
-        "{log}"
-    );
+    // The scan remains watched until the renderer has finished its private
+    // bitmap. A failed final check closes the pipe without a usable approval.
+    #[derive(Debug, PartialEq, Eq)]
+    enum Case {
+        Stable,
+        Cancel,
+        Restore,
+        Missing,
+        Short,
+        Wrong,
+        Extra,
+        Write,
+    }
+    for case in [
+        Case::Stable,
+        Case::Cancel,
+        Case::Restore,
+        Case::Missing,
+        Case::Short,
+        Case::Wrong,
+        Case::Extra,
+        Case::Write,
+    ] {
+        let (mut child, request) = start();
+        let stop = AtomicBool::new(false);
+        let mut builder = Builder::lab();
+        let (session, rows) = cold_with(
+            &root,
+            None,
+            &stop,
+            Schedule::default(),
+            Some(&mut builder),
+            &mut |_| {},
+            |_| {},
+        )
+        .unwrap();
+        let snapshot = builder.finish(rows).unwrap();
+        let response = request.reply(&snapshot).unwrap();
+        let receipt = child.prepare(&response);
+        let approval = request.approval(&response, &receipt).unwrap();
+        match case {
+            Case::Cancel => stop.store(true, Ordering::Release),
+            Case::Restore => {
+                let saved = parent.join("saved");
+                fs::rename(&dirs[2], &saved).unwrap();
+                fs::create_dir(&dirs[2]).unwrap();
+                let event = session.watch.wait(2000);
+                fs::remove_dir(&dirs[2]).unwrap();
+                fs::rename(&saved, &dirs[2]).unwrap();
+                assert_eq!(event, Err(super::super::watch::MEMBERSHIP));
+            }
+            Case::Write => {
+                let mut file = fs::OpenOptions::new()
+                    .append(true)
+                    .open(dirs[0].join("first.bin"))
+                    .unwrap();
+                file.write_all(&[1; 4096]).unwrap();
+                drop(file);
+                assert_eq!(session.watch.wait(2000), Err(super::super::watch::CHANGED));
+            }
+            _ => {}
+        }
+        let final_check = session.finish(approval);
+        let mut reply = match case {
+            Case::Cancel | Case::Restore | Case::Write => {
+                assert!(final_check.is_err());
+                Vec::new()
+            }
+            _ => final_check.unwrap().to_vec(),
+        };
+        match case {
+            Case::Missing => reply.clear(),
+            Case::Short => reply.truncate(RESPONSE - 1),
+            Case::Wrong => reply[REQUEST] ^= 1,
+            Case::Extra => reply.push(0),
+            _ => {}
+        }
+        if case == Case::Stable {
+            assert!(guard.accepts(ticket, helper::active_time()));
+        }
+        let log = helper::finish(child, &reply);
+        if case == Case::Stable {
+            assert!(guard.accepts(ticket, helper::active_time()));
+            assert!(guard.exited(ticket, helper::active_time(), true));
+        }
+        assert_eq!(
+            log.contains("LAB_PIPE_RENDERED"),
+            case == Case::Stable,
+            "{case:?} {log}"
+        );
+        assert_eq!(
+            log.contains("LAB_PIPE_REVOKED"),
+            case != Case::Stable,
+            "{case:?} {log}"
+        );
+        assert!(!log.contains("LAB_PIPE_CLOSED"));
+        println!(
+            "LAB_APPROVAL case={case:?} committed={}",
+            case == Case::Stable
+        );
+    }
     // Verify cleanup before signalling success to the supervisor.
     drop(root);
     f.close_and_check();
     println!(
-        "LAB_PIPE request={REQUEST} response={RESPONSE} frames=1 duplicate=0 empty=closed partial=closed"
+        "LAB_PIPE request={REQUEST} response={RESPONSE} frames=1 duplicate=0 empty=closed partial=closed revoked=7"
     );
 }

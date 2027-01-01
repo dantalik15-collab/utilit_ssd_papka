@@ -7,6 +7,10 @@ use std::time::{Duration, Instant};
 pub const REQUEST: usize = 48;
 pub const RESPONSE: usize = REQUEST + 3 * 16;
 pub const LIMIT: Duration = Duration::from_secs(3);
+// Each direction has its own tag. The receipt and final approval echo
+// the entire 96-byte measurement so that different totals cannot be mixed.
+const READY: u8 = 3;
+const APPROVED: u8 = 4;
 const MAX_BRANCH: u128 = crate::scan::MAX_ENTRIES as u128 * i64::MAX as u128;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -69,6 +73,10 @@ impl Request {
         let sizes = IndicatorSource::Snapshot(self.level, snapshot)
             .bind(self.level)?
             .bytes();
+        self.measurement(sizes)
+    }
+
+    fn measurement(self, sizes: [u128; 3]) -> Check<[u8; RESPONSE]> {
         let mut out = [0; RESPONSE];
         out[..REQUEST].copy_from_slice(&self.header(true)?);
         for (dst, size) in out[REQUEST..].as_chunks_mut::<16>().0.iter_mut().zip(sizes) {
@@ -79,6 +87,21 @@ impl Request {
         }
         Ok(out)
     }
+
+    /// Keep the returned bytes private until the watched scan finishes
+    /// successfully. Only the exact prepared measurement can be approved.
+    pub fn approval(self, sent: &[u8; RESPONSE], receipt: &[u8]) -> Check<[u8; RESPONSE]> {
+        let mut expected = *sent;
+        if expected[..REQUEST] != self.header(true)? {
+            return Err("unrelated measurement");
+        }
+        expected[4] = READY;
+        if receipt != expected {
+            return Err("wrong measurement receipt");
+        }
+        expected[4] = APPROVED;
+        Ok(expected)
+    }
 }
 
 /// Borrowed for drawing. The final publication consumes the pending request.
@@ -88,6 +111,13 @@ pub struct Prepared {
 }
 
 impl Prepared {
+    /// Return only after rasterization into a private, unpublished buffer.
+    pub fn receipt(&self) -> Check<[u8; RESPONSE]> {
+        let mut bytes = self.request.measurement(self.sizes)?;
+        bytes[4] = READY;
+        Ok(bytes)
+    }
+
     pub(super) fn for_level(&self, level: LabLevel) -> Check<[u128; 3]> {
         if self.request.level != level {
             return Err("wrong measurement parent");
@@ -99,7 +129,7 @@ impl Prepared {
 struct Pending {
     request: Request,
     start: Instant,
-    staged: bool,
+    staged: Option<(Instant, [u128; 3])>,
 }
 
 /// One outstanding request. Use a fresh session per helper, and begin again
@@ -140,7 +170,7 @@ impl Inbox {
         self.pending = Some(Pending {
             request,
             start: now,
-            staged: false,
+            staged: None,
         });
         Ok(request)
     }
@@ -181,22 +211,38 @@ impl Inbox {
             self.cancel();
             return Ok(None);
         }
-        if active.staged {
+        if let Some((received, original)) = active.staged {
+            if sizes != original || now < received {
+                return Err("conflicting measurement");
+            }
             return Ok(None);
         }
-        active.staged = true;
+        active.staged = Some((now, sizes));
         Ok(Some(Prepared { request, sizes }))
     }
 
     /// Call in the submission callback, after rasterization and the external
     /// geometry checks. A discarded old surface cannot revoke its successor.
-    pub fn commit(&mut self, frame: &Prepared, level: LabLevel, now: Instant) -> Check<()> {
+    pub fn commit(
+        &mut self,
+        frame: &Prepared,
+        approval: &[u8],
+        level: LabLevel,
+        now: Instant,
+    ) -> Check<()> {
         let active = self.pending.as_ref().ok_or("no current request")?;
-        if active.request != frame.request || !active.staged {
+        if active.request != frame.request {
             return Err("superseded result");
         }
-        let valid = active.request.level == level && fresh(active.start, now);
+        let (received, sizes) = active.staged.ok_or("no staged measurement")?;
+        let valid = active.request.level == level && received <= now && fresh(active.start, now);
         self.cancel();
+        let mut expected = frame.request.measurement(sizes)?;
+        expected[4] = APPROVED;
+        if sizes != frame.sizes || approval != expected {
+            self.session = 0;
+            return Err("invalid measurement approval");
+        }
         if !valid {
             return Err("view changed or expired");
         }
