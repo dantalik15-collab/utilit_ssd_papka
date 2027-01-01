@@ -19,6 +19,9 @@ mod helper;
 #[cfg(all(test, windows))]
 #[path = "../windows/raster.rs"]
 mod raster;
+#[cfg(all(test, windows))]
+#[path = "../windows/ui_probe.rs"]
+mod ui_probe;
 
 #[cfg(any(windows, test))]
 fn report_level(

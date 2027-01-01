@@ -4,6 +4,7 @@ use crate::snapshot::Snapshot;
 
 pub mod delivery;
 pub mod recovery;
+pub mod responsiveness;
 
 pub const LAST_LEVEL: u8 = 20;
 const ROOT: &str = "FolderMeterLab";

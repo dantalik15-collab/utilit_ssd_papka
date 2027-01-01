@@ -100,6 +100,10 @@ fn stdio_pipe() -> (File, File) {
 
 pub fn launch(stall: bool) -> Renderer {
     assert!(matches!(role(), Role::Controller | Role::OwnerExit));
+    restricted(CASE, if stall { "stall" } else { "paint" })
+}
+
+fn restricted(case: &str, mode: &str) -> Renderer {
     let image = std::env::current_exe().unwrap();
     assert!(image.is_absolute());
     let mut path: Vec<u16> = image.as_os_str().encode_wide().collect();
@@ -107,8 +111,7 @@ pub fn launch(stall: bool) -> Renderer {
     path.push(0);
     let mut args = vec![34];
     args.extend_from_slice(&path[..path.len() - 1]);
-    args.extend(format!("\" --exact {CASE} --nocapture --test-threads=1\0").encode_utf16());
-    let mode = if stall { "stall" } else { "paint" };
+    args.extend(format!("\" --exact {case} --nocapture --test-threads=1\0").encode_utf16());
     let mut env: Vec<u16> = format!("{WORKER}={mode}\0SystemRoot=")
         .encode_utf16()
         .collect();
@@ -421,28 +424,30 @@ pub fn leave_stalled_renderer() -> ! {
     std::process::exit(73)
 }
 
-fn controller(mode: &str) -> Command {
+fn controller(case: &str, mode: &str) -> Command {
     let mut cmd = Command::new(std::env::current_exe().unwrap());
-    cmd.args(["--exact", CASE, "--nocapture", "--test-threads=1"])
+    cmd.args(["--exact", case, "--nocapture", "--test-threads=1"])
         .env_remove(WORKER)
         .env(OWNER, mode);
     cmd
 }
 
-pub fn supervise() {
-    // The scan may write legitimate NTFS diagnostics to stderr. Keep its
-    // process and streams separate from the binary owner-exit handshake.
-    let mut snapshot = controller("snapshot").stdin(Stdio::null()).spawn().unwrap();
+fn run_controller(case: &str, mode: &str) {
+    let mut child = controller(case, mode).stdin(Stdio::null()).spawn().unwrap();
     // SAFETY: this is the original handle of our test controller.
-    let state = unsafe { WaitForSingleObject(HANDLE(snapshot.as_raw_handle()), 30_000) };
+    let state = unsafe { WaitForSingleObject(HANDLE(child.as_raw_handle()), 30_000) };
     if state != WAIT_OBJECT_0 {
         // Only this test process, identified by its retained Child handle.
-        let _ = snapshot.kill();
-        panic!("snapshot controller did not finish: {state:?}");
+        let _ = child.kill();
+        panic!("{mode} controller did not finish: {state:?}");
     }
-    assert!(snapshot.wait().unwrap().success());
+    assert!(child.wait().unwrap().success());
+}
 
-    let mut owner = controller("owner-exit")
+pub fn supervise() {
+    // Keep diagnostics separate from the binary owner-exit handshake.
+    run_controller(CASE, "snapshot");
+    let mut owner = controller(CASE, "owner-exit")
         .stdin(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -469,4 +474,44 @@ pub fn supervise() {
             start.elapsed().as_micros()
         );
     }
+}
+
+// Keep deliberate stalls and emergency exit inside one disposable process.
+// The single-threaded controller owns the only handle to its private job.
+#[test]
+fn native_ui_response() {
+    const UI: &str = "helper::native_ui_response";
+    let worker = std::env::var_os(WORKER);
+    let owner = std::env::var_os(OWNER);
+    if worker.is_none() && owner.is_none() {
+        return run_controller(UI, "ui");
+    }
+    assert!(
+        std::env::args_os()
+            .skip(1)
+            .eq(["--exact", UI, "--nocapture", "--test-threads=1"])
+    );
+    if let Some(worker) = worker {
+        assert_eq!(worker, "ui");
+        assert!(owner.is_none());
+        check_policy();
+        crate::ui_probe::run();
+    }
+    assert_eq!(owner.unwrap(), "ui");
+    let child = restricted(UI, "ui");
+    let mut code = 0;
+    // SAFETY: retain the original process and job handles across both calls.
+    unsafe {
+        assert_eq!(WaitForSingleObject(child.process.0, 18_000), WAIT_OBJECT_0);
+        GetExitCodeProcess(child.process.0, &mut code).unwrap();
+    }
+    if !(38_001..=38_500).contains(&code) {
+        let mut detail = String::new();
+        let _ = child.requests.take(4096).read_to_string(&mut detail);
+        panic!("watchdog child exit {code:#x} {detail}");
+    }
+    println!(
+        "LAB_UI_WATCH idle=1 busy=1 gap=survived delayed=ack stall_ms={} restarts=0",
+        code - 35_000
+    );
 }

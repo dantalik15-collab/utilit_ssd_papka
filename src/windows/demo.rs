@@ -1036,6 +1036,14 @@ fn select_start(update: Update, level: LabLevel) -> (Update, Option<usize>) {
 }
 
 fn message_loop(h: HWND, report: Option<(Scan, LabLevel)>) -> Result<()> {
+    pump(h, report, |_| false)
+}
+
+pub(super) fn pump(
+    h: HWND,
+    report: Option<(Scan, LabLevel)>,
+    mut handled: impl FnMut(&MSG) -> bool,
+) -> Result<()> {
     // SAFETY: this thread created h. Workers use only an unnamed event.
     unsafe {
         let mut msg = MSG::default();
@@ -1107,6 +1115,10 @@ fn message_loop(h: HWND, report: Option<(Scan, LabLevel)>) -> Result<()> {
                     0 => break,
                     _ => {}
                 }
+            }
+            // The test observer must see messages dequeued by this very loop.
+            if handled(&msg) {
+                continue;
             }
             if msg.hwnd == h && msg.message == WM_KEYDOWN {
                 if was_busy && msg.wParam.0 == 27 {
