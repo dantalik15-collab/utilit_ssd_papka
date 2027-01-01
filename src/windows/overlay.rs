@@ -1,6 +1,7 @@
 //! A short experiment, in a disposable process. The UI thread never waits
 //! for Shell or UIA after window creation. No retries after loss of trust.
 use crate::{
+    Trial,
     common::{self, Check},
     explorer, layer,
     shell::wake_event as reply_event,
@@ -61,12 +62,36 @@ struct Closed {
     destroy: Duration,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum Step {
+    Wait,
+    Show,
+    FinishHidden,
+}
+
 struct Layer<'a> {
     hwnd: HWND,
     confirmed_start: Instant,
     closed: &'a mut Option<Closed>,
 }
 impl<'a> Layer<'a> {
+    fn step(&self, mode: Trial, confirmed: usize, pending: bool, shown: bool) -> Check<Step> {
+        match mode {
+            Trial::CheckView => {
+                // SAFETY: this thread owns the hidden popup for the entire trial.
+                if shown || unsafe { IsWindowVisible(self.hwnd) }.as_bool() {
+                    return Err("unexpected visible layer");
+                }
+                if confirmed == TARGET && !pending {
+                    return Ok(Step::FinishHidden);
+                }
+            }
+            Trial::Show { .. } if !shown && !pending && confirmed > 0 => return Ok(Step::Show),
+            Trial::Show { .. } => {}
+        }
+        Ok(Step::Wait)
+    }
+
     fn register() -> Check<HINSTANCE> {
         // SAFETY: register once on the message thread in this process.
         unsafe {
@@ -324,17 +349,99 @@ fn pump(confirmed: Instant) -> Check<()> {
     Err("message backlog")
 }
 
+const TARGET: usize = 10;
+
+fn host_report() -> Check<String> {
+    use windows::{
+        Wdk::System::SystemServices::RtlGetVersion,
+        Win32::System::{
+            SystemInformation::{
+                IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_UNKNOWN, OSVERSIONINFOEXW,
+            },
+            SystemServices::{VER_NT_DOMAIN_CONTROLLER, VER_NT_SERVER, VER_NT_WORKSTATION},
+            Threading::{GetCurrentProcess, IsWow64Process2},
+        },
+    };
+    let mut info = OSVERSIONINFOEXW {
+        dwOSVersionInfoSize: size_of::<OSVERSIONINFOEXW>() as u32,
+        ..Default::default()
+    };
+    let mut process = IMAGE_FILE_MACHINE_UNKNOWN;
+    let mut native = IMAGE_FILE_MACHINE_UNKNOWN;
+    // SAFETY: RtlGetVersion accepts the extended buffer identified by its size.
+    // The pseudo-handle is borrowed. Both machine codes are stack outputs.
+    unsafe {
+        RtlGetVersion((&raw mut info).cast())
+            .ok()
+            .map_err(|_| "OS version")?;
+        IsWow64Process2(GetCurrentProcess(), &mut process, Some(&mut native))
+            .map_err(|_| "native architecture")?;
+    }
+    let product = match u32::from(info.wProductType) {
+        VER_NT_WORKSTATION => "workstation",
+        VER_NT_SERVER => "server",
+        VER_NT_DOMAIN_CONTROLLER => "domain-controller",
+        _ => return Err("unidentified OS product"),
+    };
+    Ok(format!(
+        "LAB_HOST utility={} nt={}.{}.{} product={product} native_x64={}",
+        env!("CARGO_PKG_VERSION"),
+        info.dwMajorVersion,
+        info.dwMinorVersion,
+        info.dwBuildNumber,
+        native == IMAGE_FILE_MACHINE_AMD64 && process == IMAGE_FILE_MACHINE_UNKNOWN
+    ))
+}
+
 #[derive(Default)]
 struct Timing {
+    initial: Option<(Duration, u32)>,
     first_show: Option<Duration>,
     confirmed: usize,
     slowest: Duration,
     closed: Option<Closed>,
 }
-pub fn run(light: bool, level: LabLevel) -> Check<()> {
+impl Timing {
+    fn check_result(&self) -> Check<()> {
+        if self.first_show.is_some() {
+            return Err("unexpected visible layer");
+        }
+        let closed = self.closed.ok_or("layer destruction unconfirmed")?;
+        if closed.age >= MAX_AGE {
+            return Err("layer closed past geometry deadline");
+        }
+        if self.initial.is_none() || self.confirmed != TARGET {
+            return Err("view check incomplete");
+        }
+        Ok(())
+    }
+}
+
+pub fn run(mode: Trial, level: LabLevel) -> Check<()> {
     let mut timing = Timing::default();
-    let result = trial(light, level, &mut timing);
+    let result = trial(mode, level, &mut timing);
     // Do not block on console output until after the layer has been destroyed.
+    if mode == Trial::CheckView {
+        let result = result.and_then(|()| timing.check_result());
+        let (initial, dpi) = timing.initial.unwrap_or_default();
+        println!(
+            "LAB_VIEW result={} depth={} dpi={} initial_us={} confirmations={} slowest_confirmation_us={} destroyed={} closed_age_us={} destroy_us={}",
+            if result.is_ok() {
+                "verified"
+            } else {
+                "stopped"
+            },
+            level.depth(),
+            dpi,
+            initial.as_micros(),
+            timing.confirmed,
+            timing.slowest.as_micros(),
+            timing.closed.is_some(),
+            timing.closed.map_or(0, |c| c.age.as_micros()),
+            timing.closed.map_or(0, |c| c.destroy.as_micros()),
+        );
+        return result;
+    }
     if let Some(first) = timing.first_show {
         let closed = timing.closed.ok_or("layer destruction unconfirmed")?;
         println!(
@@ -354,8 +461,11 @@ pub fn run(light: bool, level: LabLevel) -> Check<()> {
     }
     result
 }
-fn trial(light: bool, level: LabLevel, timing: &mut Timing) -> Check<()> {
+fn trial(mode: Trial, level: LabLevel, timing: &mut Timing) -> Check<()> {
     common::ordinary_user()?;
+    if mode == Trial::CheckView {
+        println!("{}", host_report()?);
+    }
     unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) }
         .map_err(|_| "DPI")?;
     normal_contrast()?;
@@ -398,25 +508,30 @@ fn trial(light: bool, level: LabLevel, timing: &mut Timing) -> Check<()> {
     let frame = result
         .recv_timeout(CLOSE_AFTER.saturating_sub(clock.elapsed()))
         .map_err(|_| "initial capture timeout or failure")??;
-    if clock.elapsed() >= CLOSE_AFTER {
+    let initial = clock.elapsed();
+    timing.initial = Some((initial, frame.dpi));
+    if initial >= CLOSE_AFTER {
         return Err("initial capture expired");
     }
     let process = explorer::pin_process(frame.pid, frame.born)?;
     let _system = Events::watch(frame.pid, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND)?;
     let _objects = Events::watch(frame.pid, EVENT_OBJECT_CREATE, EVENT_OBJECT_CONTENTSCROLLED)?;
     let mut window = Layer::new(Layer::register()?, clock, &mut timing.closed)?;
-    let strip = layer::prepare(window.hwnd, &frame, light)?;
+    let strip = layer::prepare(
+        window.hwnd,
+        &frame,
+        matches!(mode, Trial::Show { light: true }),
+    )?;
     let mut interval = Duration::ZERO;
     let mut last = Duration::ZERO;
     let mut pending = None;
-    let mut visible = false;
     loop {
         pump(window.confirmed_start)?;
         let now = clock.elapsed();
         if next_wait(now, last, None)? == 0 {
             break;
         }
-        if pending.is_none() && (!visible || now - last >= interval) {
+        if pending.is_none() && (timing.confirmed == 0 || now - last >= interval) {
             request.try_send(()).map_err(|_| "request")?;
             pending = Some(now);
         }
@@ -448,9 +563,18 @@ fn trial(light: bool, level: LabLevel, timing: &mut Timing) -> Check<()> {
         if unsafe { WaitForSingleObject(process.0, 0) } != WAIT_TIMEOUT {
             return Err("Explorer process ended");
         }
-        if !visible && pending.is_none() {
+        let step = window.step(
+            mode,
+            timing.confirmed,
+            pending.is_some(),
+            timing.first_show.is_some(),
+        )?;
+        if step != Step::Wait {
             if next_wait(clock.elapsed(), last, None)? == 0 {
                 break;
+            }
+            if step == Step::FinishHidden {
+                return Ok(());
             }
             // SAFETY: only our own hidden popup is shown. Never activate it.
             unsafe {
@@ -466,7 +590,6 @@ fn trial(light: bool, level: LabLevel, timing: &mut Timing) -> Check<()> {
             }
             .map_err(|_| "show layer")?;
             timing.first_show = Some(clock.elapsed());
-            visible = true;
             // Showing the popup can synchronously dispatch messages. Check
             // them before waiting, even if the worker has not responded.
             pump(window.confirmed_start)?;
@@ -477,7 +600,7 @@ fn trial(light: bool, level: LabLevel, timing: &mut Timing) -> Check<()> {
         }
         wait_for_activity(&process, &ready, wait)?;
     }
-    if visible {
+    if timing.first_show.is_some() {
         Ok(())
     } else {
         Err("trial expired")
@@ -487,6 +610,42 @@ fn trial(light: bool, level: LabLevel, timing: &mut Timing) -> Check<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn host_report_separates_product_from_build() {
+        let report = host_report().unwrap();
+        eprintln!("{report}");
+        assert!(report.contains(" nt=10.0."));
+        assert!(report.contains(" product="));
+        assert!(report.contains(" native_x64="));
+    }
+
+    #[test]
+    fn hidden_check_requires_all_confirmations_and_timely_destruction() {
+        let mut t = Timing {
+            initial: Some((Duration::from_millis(100), 96)),
+            confirmed: TARGET,
+            ..Timing::default()
+        };
+        assert_eq!(t.check_result(), Err("layer destruction unconfirmed"));
+        t.closed = Some(Closed {
+            age: MAX_AGE,
+            destroy: Duration::ZERO,
+        });
+        assert_eq!(t.check_result(), Err("layer closed past geometry deadline"));
+        t.closed.as_mut().unwrap().age = MAX_AGE - Duration::from_micros(1);
+        assert_eq!(t.check_result(), Ok(()));
+        for n in (0..TARGET).chain([TARGET + 1]) {
+            t.confirmed = n;
+            assert_eq!(t.check_result(), Err("view check incomplete"));
+        }
+        t.confirmed = TARGET;
+        t.first_show = Some(Duration::ZERO);
+        assert_eq!(t.check_result(), Err("unexpected visible layer"));
+        t.first_show = None;
+        t.initial = None;
+        assert_eq!(t.check_result(), Err("view check incomplete"));
+    }
+
     #[test]
     fn native_process_end_beats_simultaneous_reply_without_waiting() {
         let ready = reply_event().unwrap();
@@ -552,6 +711,26 @@ mod tests {
             };
             assert_eq!(layer::prepare(h, &f, false).unwrap(), area);
             assert_eq!(bounds(h).unwrap(), area);
+            assert!(!IsWindowVisible(h).as_bool());
+            for n in 0..=TARGET {
+                assert_eq!(layer.step(Trial::CheckView, n, true, false), Ok(Step::Wait));
+                assert_eq!(
+                    layer.step(Trial::CheckView, n, false, false),
+                    Ok(if n == TARGET {
+                        Step::FinishHidden
+                    } else {
+                        Step::Wait
+                    })
+                );
+            }
+            assert!(layer.step(Trial::CheckView, TARGET, false, true).is_err());
+            for light in [false, true] {
+                let mode = Trial::Show { light };
+                assert_eq!(layer.step(mode, 0, false, false), Ok(Step::Wait));
+                assert_eq!(layer.step(mode, 1, true, false), Ok(Step::Wait));
+                assert_eq!(layer.step(mode, 1, false, false), Ok(Step::Show));
+                assert_eq!(layer.step(mode, 2, false, true), Ok(Step::Wait));
+            }
             assert!(!IsWindowVisible(h).as_bool());
             // Reuse the hidden test window for independent invalidations.
             // In production a trial ends permanently on the first signal.
