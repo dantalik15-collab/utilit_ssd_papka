@@ -6,6 +6,9 @@ mod common;
 #[path = "../windows/demo.rs"]
 mod demo;
 #[cfg(windows)]
+#[path = "../windows/instance.rs"]
+mod instance;
+#[cfg(windows)]
 #[path = "../windows/ntfs.rs"]
 mod ntfs;
 #[cfg(windows)]
@@ -41,7 +44,20 @@ fn main() -> std::process::ExitCode {
             .eq([std::ffi::OsString::from(name)])
     };
     let branches = flag("--check-branches-d");
-    if branches || flag("--check-d") {
+    let check = branches || flag("--check-d");
+    let report = report_level(std::env::args_os().skip(1));
+    let tree = report.is_some() || flag("--tree-d");
+    if !check && !tree && !flag("--lab-d") {
+        eprintln!(
+            "Lab only. Read README.md before using --check-d, --check-branches-d, --lab-d, --tree-d or --report-d [--depth 0..20]."
+        );
+        return std::process::ExitCode::FAILURE;
+    }
+    if let Err(reason) = instance::enter(folder_meter::lab::recovery::Role::Scanner) {
+        eprintln!("STOP: {reason}.");
+        return std::process::ExitCode::FAILURE;
+    }
+    if check {
         use ntfs::cloud::Outcome;
         match common::bounded(move || ntfs::cloud::diagnose(branches)) {
             Ok(Outcome::NoRoot) => {
@@ -59,14 +75,11 @@ fn main() -> std::process::ExitCode {
         }
         return std::process::ExitCode::FAILURE;
     }
-    let report = report_level(std::env::args_os().skip(1));
-    if report.is_some() || flag("--tree-d") {
+    if tree {
         println!("Тестовый снимок D:\\FolderMeterLab. До завершения данные предварительные.");
         let result = if let Some(level) = report {
-            common::ordinary_user().and_then(|()| {
-                demo::run(Some((ntfs::tree::report, level)))
-                    .map_err(|_| "отчёт остановлен или недоступен")
-            })
+            demo::run(Some((ntfs::tree::report, level)))
+                .map_err(|_| "отчёт остановлен или недоступен")
         } else {
             common::with_timeout(ntfs::tree::measure, 15)
         };
@@ -77,12 +90,6 @@ fn main() -> std::process::ExitCode {
                 std::process::ExitCode::FAILURE
             }
         };
-    }
-    if !flag("--lab-d") {
-        eprintln!(
-            "Lab only. Read README.md before using --check-d, --check-branches-d, --lab-d, --tree-d or --report-d [--depth 0..20]."
-        );
-        return std::process::ExitCode::FAILURE;
     }
     match common::bounded(ntfs::sample) {
         Ok(n) => {

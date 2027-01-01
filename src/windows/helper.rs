@@ -1,14 +1,14 @@
 //! Test harness only. A single-threaded controller launches its own image.
 //! Never launch an arbitrary path, attach to an existing process or retry
 //! without the required attributes.
-use crate::common::Owned;
+use crate::{common::Owned, instance};
 use folder_meter::lab::recovery::{Demand, Role as Module, Step, Supervisor, Ticket};
 use std::{
     fs::File,
     io::{self, Read, Write},
     os::windows::{
         ffi::OsStrExt,
-        io::{AsRawHandle, FromRawHandle},
+        io::{AsRawHandle, FromRawHandle, OwnedHandle},
     },
     process::{Command, Stdio},
     sync::mpsc,
@@ -104,6 +104,17 @@ pub fn launch(stall: bool) -> Renderer {
 }
 
 fn restricted(case: &str, mode: &str) -> Renderer {
+    spawn_restricted(case, mode, None)
+}
+
+// Acquire before CreateProcessW. If Windows rejects the reservation, no
+// helper is created. The child retains its copy through process teardown.
+fn reserved_scanner() -> crate::common::Check<Renderer> {
+    let lease = instance::reserve(Module::Scanner)?;
+    Ok(spawn_restricted(CASE, "stall", Some(lease)))
+}
+
+fn spawn_restricted(case: &str, mode: &str, lease: Option<OwnedHandle>) -> Renderer {
     let image = std::env::current_exe().unwrap();
     assert!(image.is_absolute());
     let mut path: Vec<u16> = image.as_os_str().encode_wide().collect();
@@ -141,7 +152,11 @@ fn restricted(case: &str, mode: &str) -> Renderer {
             size_of_val(&limits) as u32,
         )
         .expect("set job limits");
-        for h in pipes {
+        let mut allowed = pipes.to_vec();
+        if let Some(marker) = &lease {
+            allowed.push(HANDLE(marker.as_raw_handle()));
+        }
+        for &h in &allowed {
             SetHandleInformation(h, HANDLE_FLAG_INHERIT.0, HANDLE_FLAG_INHERIT)
                 .expect("pipe inheritance");
         }
@@ -155,8 +170,8 @@ fn restricted(case: &str, mode: &str) -> Renderer {
             ),
             (
                 PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-                pipes.as_ptr().cast(),
-                size_of_val(&pipes),
+                allowed.as_ptr().cast(),
+                size_of_val(allowed.as_slice()),
             ),
             (
                 PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY,
@@ -399,7 +414,10 @@ pub fn leave_stalled_renderer() -> ! {
         )
         .unwrap();
     }
-    let child = launch(true);
+    let child = reserved_scanner().unwrap();
+    // The controller no longer holds the marker. Only the stalled child
+    // can keep the reservation alive at this point.
+    assert!(matches!(reserved_scanner(), Err(instance::BUSY)));
     drop(extra);
     assert_eq!(child.packet::<1>(), [1]);
     let (tx, rx) = mpsc::sync_channel(1);
@@ -455,6 +473,12 @@ pub fn supervise() {
     let ready = receive::<8>(owner.stderr.take().unwrap(), 10).expect("owner handshake");
     assert_eq!(&ready[..4], b"JOB1", "controller failed, {ready:?}");
     let pid = u32::from_le_bytes(ready[4..].try_into().unwrap());
+    // Simulate a fresh app checking both roles from a separate process.
+    assert_eq!(
+        instance::reserve(Module::Scanner).unwrap_err(),
+        instance::BUSY
+    );
+    let independent = instance::reserve(Module::Shell).unwrap();
     // SAFETY: the owner still holds the original handle and is waiting for
     // our acknowledgement. Only request permission to wait, never to kill.
     unsafe {
@@ -474,6 +498,15 @@ pub fn supervise() {
             start.elapsed().as_micros()
         );
     }
+    let _next = instance::reserve(Module::Scanner).unwrap();
+    assert_eq!(
+        instance::reserve(Module::Shell).unwrap_err(),
+        instance::BUSY
+    );
+    drop(independent);
+    println!(
+        "LAB_INSTANCE prelaunch=blocked separate_process=blocked peer=independent after_exit=ready"
+    );
 }
 
 // Keep deliberate stalls and emergency exit inside one disposable process.

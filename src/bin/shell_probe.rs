@@ -6,6 +6,9 @@ mod common;
 #[path = "../windows/explorer.rs"]
 mod explorer;
 #[cfg(windows)]
+#[path = "../windows/instance.rs"]
+mod instance;
+#[cfg(windows)]
 #[path = "../windows/shell.rs"]
 mod shell;
 #[cfg(windows)]
@@ -41,6 +44,10 @@ fn main() -> std::process::ExitCode {
         );
         return std::process::ExitCode::FAILURE;
     };
+    if let Err(reason) = instance::enter(folder_meter::lab::recovery::Role::Shell) {
+        eprintln!("STOP: {reason}.");
+        return std::process::ExitCode::FAILURE;
+    }
     if theme.is_some() {
         println!("Simulated values only. Clear selection and move the pointer off the rows.");
     }
