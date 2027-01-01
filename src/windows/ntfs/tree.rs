@@ -417,6 +417,8 @@ struct Session<'a> {
     root_id: [u8; 16],
     lab: Entry,
     anchors: [Entry; 3],
+    // Per attempt, including retries. No timings or hints in the cache.
+    first_turns: Schedule,
     // Attribute handles opened under observation, consumed once.
     // They never enter the size cache or the next scan attempt.
     confirmed: [Option<Owned>; 3],
@@ -470,13 +472,17 @@ impl<'a> Session<'a> {
         let folder = for_listing(&meta)?;
         #[cfg(test)]
         flat::mark("lab");
-        let anchor = |slot| {
+        let mut costs = [(Duration::ZERO, Duration::ZERO); 3];
+        let mut anchor = |slot| {
             checkpoint()?;
+            let start = Instant::now();
             let (entry, handle) =
                 discover(&folder, slot, volume, pinned.map(|p| p.branches[slot]))?;
             #[cfg(test)]
             let mut detail = flat::detail(slot);
+            let closing = Instant::now();
             drop(handle);
+            costs[slot] = (closing.duration_since(start), closing.elapsed());
             #[cfg(test)]
             detail("close_before_watch");
             Ok(entry)
@@ -502,6 +508,7 @@ impl<'a> Session<'a> {
             root_id: id.FileId.Identifier,
             lab,
             anchors,
+            first_turns: Schedule::after_discovery(costs),
             confirmed,
             folder,
             watch,
@@ -626,6 +633,12 @@ impl<'a> Session<'a> {
         if let Some(rows) = self.cached()? {
             return Ok((rows, true));
         }
+        // An explicit F5 plan comes from an actual complete snapshot and
+        // takes precedence over indirect timing evidence.
+        let schedule = match schedule {
+            Schedule::ThreeWay => self.first_turns,
+            explicit => explicit,
+        };
         let mut cache = self.cache.take().ok_or("session revoked")?;
         let start = self.started.elapsed();
         let mut branches: [Option<Branch>; 3] = [None, None, None];
@@ -637,6 +650,8 @@ impl<'a> Session<'a> {
             schedule,
             || self.check(),
             |i| {
+                #[cfg(test)]
+                let opening = branches[i].is_none();
                 let switched = previous.replace(i) != Some(i);
                 if let Some(branch) = &branches[i] {
                     // A suspended cursor can still have unused entries on its
@@ -653,7 +668,7 @@ impl<'a> Session<'a> {
                     unopened -= 1;
                     #[cfg(test)]
                     if i == 1 {
-                        flat::mark("wide_batch");
+                        flat::mark("before_small");
                     }
                     if let Some(expected) = self.target {
                         volume::verify(expected)?;
@@ -679,7 +694,7 @@ impl<'a> Session<'a> {
                 )?;
                 entered |= matches!(step, Step::Enter);
                 #[cfg(test)]
-                if i == 0 && visited == 0 {
+                if i == 0 && opening {
                     flat::mark("wide_first");
                 }
                 if matches!(step, Step::Defer) {
@@ -716,6 +731,11 @@ impl<'a> Session<'a> {
         Ok((rows, false))
     }
 }
+
+// Timing comparisons and race tests that depend on a specific first slot
+// use an explicit stable order, independent of host scheduling jitter.
+#[cfg(test)]
+const FIXED_ORDER: Schedule = Schedule::Refresh([true; 3]);
 
 #[cfg(test)]
 fn cold<'a>(
@@ -1267,13 +1287,21 @@ mod tests {
         let path = f.branch(0);
         let saved = path.with_file_name("previous");
         let mut order = Vec::new();
-        let reason = cold(&root, None, None, |event| {
-            order.push(event.map(|x| x.0));
-            if order.len() == 1 {
-                fs::rename(&path, &saved).unwrap();
-                fs::create_dir(&path).unwrap();
-            }
-        })
+        let reason = cold_with(
+            &root,
+            None,
+            &UNINTERRUPTED,
+            FIXED_ORDER,
+            None,
+            &mut |_| {},
+            |event| {
+                order.push(event.map(|x| x.0));
+                if order.len() == 1 {
+                    fs::rename(&path, &saved).unwrap();
+                    fs::create_dir(&path).unwrap();
+                }
+            },
+        )
         .err();
         fs::remove_dir(&path).unwrap();
         fs::rename(&saved, &path).unwrap();
@@ -1596,7 +1624,7 @@ mod tests {
                 &root,
                 target,
                 &stop,
-                Schedule::default(),
+                FIXED_ORDER,
                 None,
                 &mut |_| {},
                 |event| {
@@ -1637,7 +1665,7 @@ mod tests {
         // run creates its own watch and empty cache. Include retries in timing.
         let mut times = [[const { Vec::new() }; 3], [const { Vec::new() }; 3]];
         let mut retries = [0; 2];
-        let plans = [Schedule::ShortStart, Schedule::default()];
+        let plans = [Schedule::ShortStart, FIXED_ORDER];
         for pair in 0..=samples {
             for turn in 0..2 {
                 let plan = (pair + turn) % 2;
@@ -2169,19 +2197,27 @@ mod tests {
         let mut attempts = 0;
         let mut resets = 0;
         let mut builder = Builder::lab();
-        let result = cold(&root, None, Some(&mut builder), |event| match event {
-            Some((0, _)) => {
-                attempts += 1;
-                // The first row has already been read. Invalidate it on
-                // every attempt without changing the root identities.
-                let mut out = OpenOptions::new().append(true).open(&file).unwrap();
-                out.write_all(&[1; 4096]).unwrap();
-                drop(out);
-                std::thread::sleep(Duration::from_millis(30));
-            }
-            None => resets += 1,
-            _ => {}
-        });
+        let result = cold_with(
+            &root,
+            None,
+            &UNINTERRUPTED,
+            FIXED_ORDER,
+            Some(&mut builder),
+            &mut |_| {},
+            |event| match event {
+                Some((0, _)) => {
+                    attempts += 1;
+                    // The first row has already been read. Invalidate it on
+                    // every attempt without changing the root identities.
+                    let mut out = OpenOptions::new().append(true).open(&file).unwrap();
+                    out.write_all(&[1; 4096]).unwrap();
+                    drop(out);
+                    std::thread::sleep(Duration::from_millis(30));
+                }
+                None => resets += 1,
+                _ => {}
+            },
+        );
         assert!(matches!(result, Err("frequent tree changes")));
         assert_eq!((attempts, resets), (3, 2));
     }
@@ -2249,6 +2285,53 @@ mod tests {
     }
 
     #[test]
+    fn native_slow_setup_preserves_slots_and_revokes_before_delayed_listing() {
+        let mut f = Fixture::create("slowsetup");
+        let wide = f.write(f.branch(0).join("item-late.bin"), 8192);
+        let small = f.write(f.branch(1).join("small.bin"), 4096);
+        let root = f.handle();
+        let original = mock_volume(12);
+        let mut costs = [(Duration::ZERO, Duration::ZERO); 3];
+        costs[0] = (Duration::from_millis(108), Duration::from_millis(104));
+        for (plan, expected) in [
+            (Schedule::ThreeWay, [1, 2, 0]),
+            (Schedule::Refresh([true, false, false]), [0, 1, 2]),
+        ] {
+            let mut session = Session::start(&root, None, &UNINTERRUPTED).unwrap();
+            session.first_turns = Schedule::after_discovery(costs);
+            let mut order = Vec::new();
+            let mut builder = Builder::lab();
+            let (rows, hit) = session
+                .read_into(plan, |i, _| order.push(i), Some(&mut builder), &mut |_| {})
+                .unwrap();
+            assert!(!hit);
+            assert_eq!(order, expected);
+            assert_eq!(rows.map(|r| r.size), [wide, small, 0].map(Size::Complete));
+            let snapshot = builder.finish(rows).unwrap();
+            assert_eq!(snapshot.folders()[1].direct(), wide);
+            assert_eq!(snapshot.folders()[2].direct(), small);
+            assert_eq!(session.cached().unwrap(), Some(rows));
+            session.finish(()).unwrap();
+        }
+        let _guard = SimulatedDrive::set(Ok(original));
+        let mut session = Session::start(&root, Some(original), &UNINTERRUPTED).unwrap();
+        session.first_turns = Schedule::after_discovery(costs);
+        LISTING_OPENS.set(0);
+        ITEM_OPENS.set(0);
+        let mut order = Vec::new();
+        let result = session.read(|slot, _| {
+            order.push(slot);
+            volume::SIMULATED.set(Some(Ok(mock_volume(13))));
+        });
+        assert_eq!(result, Err("drive changed"));
+        assert_eq!(order, [1]);
+        assert_eq!((LISTING_OPENS.get(), ITEM_OPENS.get()), (1, 0));
+        assert!(session.confirmed.iter().all(Option::is_none));
+        assert_eq!(session.cached(), Err("session revoked"));
+        println!("LAB_PRIORITY delayed_listing=blocked files=0 cache=revoked refresh=preserved");
+    }
+
+    #[test]
     fn native_changed_drive_stops_before_another_result() {
         let f = Fixture::create("drive-change");
         let root = f.handle();
@@ -2288,18 +2371,26 @@ mod tests {
                 let _guard = SimulatedDrive::set(Ok(original));
                 let mut delivered = Vec::new();
                 ITEM_OPENS.set(0);
-                let result = cold(&root, Some(original), None, |event| {
-                    let Some((i, _)) = event else {
-                        delivered.clear();
-                        ITEM_OPENS.set(0);
-                        return;
-                    };
-                    delivered.push(i);
-                    if i == last {
-                        assert_eq!(ITEM_OPENS.get(), opened);
-                        volume::SIMULATED.set(Some(Ok(mock_volume(13))));
-                    }
-                });
+                let result = cold_with(
+                    &root,
+                    Some(original),
+                    &UNINTERRUPTED,
+                    FIXED_ORDER,
+                    None,
+                    &mut |_| {},
+                    |event| {
+                        let Some((i, _)) = event else {
+                            delivered.clear();
+                            ITEM_OPENS.set(0);
+                            return;
+                        };
+                        delivered.push(i);
+                        if i == last {
+                            assert_eq!(ITEM_OPENS.get(), opened);
+                            volume::SIMULATED.set(Some(Ok(mock_volume(13))));
+                        }
+                    },
+                );
                 assert!(matches!(result, Err("drive changed")));
                 assert_eq!(delivered, [1, 2][..last]);
                 assert_eq!(ITEM_OPENS.get(), opened);

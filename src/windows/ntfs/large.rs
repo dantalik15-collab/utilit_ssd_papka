@@ -56,7 +56,7 @@ pub(super) fn run(hosted: bool) {
             &root,
             target,
             &UNINTERRUPTED,
-            Schedule::default(),
+            FIXED_ORDER,
             Some(&mut outline),
             &mut |count| {
                 progress = count;
@@ -113,7 +113,7 @@ pub(super) fn run(hosted: bool) {
         &root,
         target,
         &stop,
-        Schedule::default(),
+        FIXED_ORDER,
         Some(&mut outline),
         &mut |count| {
             meter.observe();

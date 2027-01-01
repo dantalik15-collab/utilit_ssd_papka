@@ -44,7 +44,7 @@ pub(super) fn run(hosted: bool) {
                 &root,
                 target,
                 &UNINTERRUPTED,
-                Schedule::default(),
+                FIXED_ORDER,
                 Some(&mut outline),
                 &mut |_| {},
                 |event| match event {

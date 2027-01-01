@@ -54,6 +54,19 @@ pub enum Schedule {
 pub const FIRST_TURN: u32 = 32;
 
 impl Schedule {
+    /// A slow metadata open AND close can precede a slow listing on NTFS.
+    /// Rank only the first turns. Do not infer folder sizes from latency.
+    pub fn after_discovery(costs: [(Duration, Duration); 3]) -> Self {
+        const SLOW: Duration = Duration::from_millis(10);
+        let early = costs.map(|(open, close)| open < SLOW || close < SLOW);
+        // Keep the normal plan if the stable partition would change nothing.
+        if early.windows(2).any(|p| !p[0] && p[1]) {
+            Self::Refresh(early)
+        } else {
+            Self::ThreeWay
+        }
+    }
+
     pub(crate) fn after_complete(rows: [Reading; 3]) -> Self {
         // A directory needs one more step to confirm the end.
         Self::Refresh(rows.map(|row| row.visited < FIRST_TURN))
@@ -79,8 +92,8 @@ pub fn run_with<const N: usize, E>(
     let mut rows = [Reading::default(); N];
     let mut bytes = [0u128; N];
     let mut remaining = N;
-    // Keep the 128-step prefix per slot. On refresh only, let formerly
-    // short branches go first. A stale hint can neither skip a branch nor
+    // Keep the 128-step prefix per slot. Let the branches preferred by a
+    // discovery or refresh hint go first. A stale hint can neither skip a branch nor
     // extend its turn. All checks, rows and callbacks use original slots.
     let mut order = [0, 1, 2];
     if let Schedule::Refresh(short) = schedule {

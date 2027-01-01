@@ -142,23 +142,34 @@ pub(super) fn run(hosted: bool) {
             println!("LAB_CACHE {pass} stage={stage} elapsed_us={us}");
         }
         let last = events.rsplit(|e| e.0 == "reset").next().unwrap();
+        let stages = last.iter().map(|e| e.0).collect::<Vec<_>>();
+        let (setup, scan) = stages.split_at(7);
         assert_eq!(
-            last.iter().map(|e| e.0).collect::<Vec<_>>(),
+            setup,
             [
-                "session",
-                "volume",
-                "lab",
-                "anchors",
-                "watch",
-                "confirm",
-                "roots",
-                "wide_open",
-                "wide_first",
-                "wide_batch",
-                "small_open",
-                "small_result"
+                "session", "volume", "lab", "anchors", "watch", "confirm", "roots"
             ]
         );
+        let small_before_wide = matches!(session.first_turns, Schedule::Refresh([false, true, _]));
+        let expected_stages = if small_before_wide {
+            [
+                "before_small",
+                "small_open",
+                "small_result",
+                "wide_open",
+                "wide_first",
+            ]
+        } else {
+            [
+                "wide_open",
+                "wide_first",
+                "before_small",
+                "small_open",
+                "small_result",
+            ]
+        };
+        assert_eq!(scan, expected_stages);
+        println!("LAB_PRIORITY {pass} small_before_wide={small_before_wide}");
         let mut previous = meter.start;
         let mut attempt = 1;
         for &(stage, end) in events {
@@ -169,7 +180,8 @@ pub(super) fn run(hosted: bool) {
                 attempt += 1;
             }
         }
-        assert_eq!(previous.duration_since(meter.start).as_micros(), small_us);
+        let ready = last.iter().find(|e| e.0 == "small_result").unwrap().1;
+        assert_eq!(ready.duration_since(meter.start).as_micros(), small_us);
         let snapshot = outline.finish(rows).unwrap();
         assert_eq!(snapshot.folders().len(), 4);
         for (folder, count) in snapshot.folders().iter().zip([COUNT + 1, COUNT, 1, 0]) {
@@ -204,10 +216,35 @@ pub(super) fn run(hosted: bool) {
         drop(session);
         meter.finish(pass, 1);
     }
+    // Independent session after quiet time, no new writes, no cached rows.
+    // Avoid a third full traversal by cancelling at the first small result.
+    std::thread::sleep(Duration::from_secs(2));
+    let stop = AtomicBool::new(false);
+    let start = Instant::now();
+    let mut idle = Session::start(&root, target, &stop).unwrap();
+    let setup = start.elapsed().as_micros();
+    let mut elapsed = None;
+    LISTING_OPENS.set(0);
+    let result = idle.read(|slot, row| {
+        if slot == 1 {
+            elapsed = Some(start.elapsed().as_micros());
+            assert_eq!(row.size, Size::Complete(small));
+            stop.store(true, Ordering::Release);
+        }
+    });
+    assert_eq!(result, Err("scan cancelled"));
+    assert!(idle.confirmed.iter().all(Option::is_none));
+    println!(
+        "LAB_PRIORITY idle_ms=2000 setup_us={setup} small_us={} listings={}",
+        elapsed.unwrap(),
+        LISTING_OPENS.get()
+    );
+    drop(idle);
     for trial in [
         Trial::Metadata,
         Trial::Page,
         Trial::Cold,
+        Trial::Latency,
         Trial::Refresh(refresh),
     ] {
         compare_start(&root, target, small, trial);
@@ -271,6 +308,7 @@ enum Trial {
     Metadata,
     Page,
     Cold,
+    Latency,
     Refresh(Schedule),
 }
 
@@ -304,10 +342,20 @@ fn compare_start(root: &Owned, target: Option<Volume>, small: u128, trial: Trial
             let calls = METADATA_READS.get();
             let previous = reads[mode].replace(calls);
             assert!(previous.is_none_or(|n| n == calls));
+            // Isolate paired comparisons from incidental delays. Inject
+            // just the timing evidence, never sleeps or directory counts.
+            session.first_turns = Schedule::ThreeWay;
             let plan = match (trial, mode) {
                 (Trial::Refresh(hint), 1) => hint,
+                (Trial::Latency, 1) => {
+                    let mut costs = [(Duration::ZERO, Duration::ZERO); 3];
+                    costs[0] = (Duration::from_millis(108), Duration::from_millis(104));
+                    session.first_turns = Schedule::after_discovery(costs);
+                    Schedule::ThreeWay
+                }
                 _ => Schedule::default(),
             };
+            LISTING_OPENS.set(0);
             let result = session.read_into(
                 plan,
                 |slot, row| {
@@ -321,6 +369,8 @@ fn compare_start(root: &Owned, target: Option<Volume>, small: u128, trial: Trial
             let (bytes, read) = PAGE_TIME.take().unwrap();
             assert_eq!(bytes, if FULL_PAGE.take() { 16384 } else { 4096 });
             assert_eq!(result, Err("scan cancelled"));
+            let reordered = mode == 1 && matches!(trial, Trial::Latency | Trial::Refresh(_));
+            assert_eq!(LISTING_OPENS.get(), if reordered { 1 } else { 2 });
             assert!(session.confirmed.iter().all(Option::is_none));
             assert_eq!(PINNED_OPENS.get()[1], 2);
             let legacy = siblings::LEGACY.take();
@@ -347,6 +397,11 @@ fn compare_start(root: &Owned, target: Option<Volume>, small: u128, trial: Trial
             assert_eq!(old, new);
             ("LAB_COLD", "defer")
         }
+        Trial::Latency => {
+            assert_eq!(old, new);
+            println!("LAB_PRIORITY simulated=true listings_before_cancel=2/1");
+            ("LAB_PRIORITY", "simulated")
+        }
         Trial::Refresh(_) => {
             assert_eq!(old, new);
             ("LAB_F5", "hint")
@@ -354,7 +409,7 @@ fn compare_start(root: &Owned, target: Option<Volume>, small: u128, trial: Trial
     };
     for (stage, times) in [("setup", setup), ("listing", pages), ("small", times)] {
         // With a hint we list a different branch first.
-        if stage == "listing" && matches!(trial, Trial::Refresh(_)) {
+        if stage == "listing" && matches!(trial, Trial::Refresh(_) | Trial::Latency) {
             continue;
         }
         let faster = times[1]

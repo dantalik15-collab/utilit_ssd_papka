@@ -602,3 +602,45 @@ fn invalid_repeated_deferrals_stop_and_cannot_publish_zero() {
     assert_eq!(rows.map(|row| row.size), [Size::Limited; 3]);
     assert_eq!(calls, [2; 3]);
 }
+
+#[test]
+fn discovery_needs_two_delays_and_never_uses_a_size_guess() {
+    use scan::Schedule;
+    let ms = Duration::from_millis;
+    let quick = (ms(0), ms(0));
+    let slow = (ms(10), ms(10));
+    for first in [(ms(9), ms(100)), (ms(100), ms(9)), quick] {
+        assert!(matches!(
+            Schedule::after_discovery([first, quick, quick]),
+            Schedule::ThreeWay
+        ));
+    }
+    for mask in 0..8 {
+        let costs = std::array::from_fn(|i| if mask & (1 << i) != 0 { slow } else { quick });
+        let mut order = Vec::new();
+        let mut seen = [false; 3];
+        let rows = scan::run_with::<3, ()>(
+            Schedule::after_discovery(costs),
+            || Ok(()),
+            |i| {
+                if std::mem::replace(&mut seen[i], true) {
+                    return Ok(End);
+                }
+                Ok(if i == 1 {
+                    ChildDenied
+                } else {
+                    Bytes(100 + i as u64)
+                })
+            },
+            |i, _| order.push(i),
+        )
+        .unwrap();
+        let mut expected = [0, 1, 2];
+        expected.sort_by_key(|i| mask & (1 << i) != 0);
+        assert_eq!(order, expected);
+        assert_eq!(
+            rows.map(|r| r.size),
+            [Size::Complete(100), Size::Partial(0), Size::Complete(102)]
+        );
+    }
+}
