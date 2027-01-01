@@ -3,6 +3,7 @@
 use crate::{
     common::{self, Check},
     explorer, layer,
+    shell::wake_event as reply_event,
 };
 use folder_meter::{
     binding::{Bounds, MAX_AGE},
@@ -10,7 +11,7 @@ use folder_meter::{
     overlay::{CLOSE_AFTER, Frame, next_wait, refresh_after, renew},
 };
 use std::{
-    os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    os::windows::io::{AsRawHandle, OwnedHandle},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -24,7 +25,7 @@ use windows::{
         Graphics::Dwm::*,
         System::{
             LibraryLoader::GetModuleHandleW,
-            Threading::{CreateEventW, SetEvent, WaitForSingleObject},
+            Threading::{SetEvent, WaitForSingleObject},
         },
         UI::{Accessibility::*, HiDpi::*, WindowsAndMessaging::*},
     },
@@ -272,15 +273,8 @@ fn unobstructed(frame: &Frame, layer: HWND) -> Check<()> {
     Err("window order budget")
 }
 
-// Auto-reset is sufficient: only one capture can be in flight. The worker
-// holds a reference to the event, never to the overlay window.
-fn reply_event() -> Check<Arc<OwnedHandle>> {
-    // SAFETY: transfer ownership of a newly created unnamed event once.
-    unsafe {
-        let event = CreateEventW(None, false, false, None).map_err(|_| "reply event")?;
-        Ok(Arc::new(OwnedHandle::from_raw_handle(event.0)))
-    }
-}
+#[cfg(test)]
+use windows::Win32::System::Threading::CreateEventW;
 
 fn wait_for_activity(process: &common::Owned, ready: &OwnedHandle, wait: u32) -> Check<()> {
     // Put process exit first so it takes precedence over a simultaneous reply.

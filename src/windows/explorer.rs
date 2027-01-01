@@ -465,7 +465,7 @@ impl Reader {
         check()?;
         let first = self
             .shell
-            .sample(initial.window.0 as isize, initial.pid, overlay)?;
+            .sample(initial.window.0 as isize, initial.pid, overlay, started)?;
         check()?;
         let a = self.snapshot(&first, initial.pid)?;
         binding::bind(&first, &a)?;
@@ -474,7 +474,7 @@ impl Reader {
         check()?;
         let last = self
             .shell
-            .sample(initial.window.0 as isize, initial.pid, overlay)?;
+            .sample(initial.window.0 as isize, initial.pid, overlay, started)?;
         check()?;
         self.device = Some(target);
         // SAFETY: query only the foreground window just revalidated above.

@@ -1,23 +1,36 @@
-//! One synchronous STA sample. No subscriptions, interface pointers or PIDLs
+//! One message-pumping STA per trial. No subscriptions, interface pointers or PIDLs
 //! cross the apartment boundary. Only a single isolated Explorer view is allowed.
 use crate::common::Check;
 use folder_meter::{
-    binding::{Bounds, NAMES, Shell},
+    binding::{Bounds, MAX_AGE, NAMES, Shell},
     lab::LabLevel,
+};
+use std::{
+    os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    sync::{
+        Arc,
+        mpsc::{Receiver, SyncSender, sync_channel},
+    },
+    time::Instant,
 };
 use windows::{
     Win32::{
         Foundation::*,
         Graphics::Gdi::ClientToScreen,
         Storage::EnhancedStorage::PKEY_Size,
-        System::{Com::*, SystemServices::*, Variant::VARIANT},
+        System::{
+            Com::*,
+            SystemServices::*,
+            Threading::{CreateEventW, SetEvent},
+            Variant::VARIANT,
+        },
         UI::{
             HiDpi::*,
             Shell::{Common::ITEMIDLIST, *},
             WindowsAndMessaging::*,
         },
     },
-    core::Interface,
+    core::{IUnknown, Interface},
 };
 
 struct Pidl(*mut ITEMIDLIST);
@@ -48,19 +61,25 @@ impl Drop for Pidl {
     }
 }
 
-// Compare canonical COM identity only within one STA sample. A recycled
-// HWND or the same path in a replacement view is not sufficient.
-fn same_view(first: &impl Interface, last: &impl Interface) -> Check<()> {
-    use windows::core::IUnknown;
-    let a = first.cast::<IUnknown>().map_err(|_| "view identity")?;
-    let b = last.cast::<IUnknown>().map_err(|_| "view identity")?;
-    if a.as_raw() != b.as_raw() {
-        return Err("active view replaced");
+// Keep the canonical IUnknown alive across BOTH Shell reads, the UIA
+// snapshots between them, and all renewals. Never compare released pointers.
+#[derive(Default)]
+struct View(Option<IUnknown>);
+impl View {
+    fn check(&mut self, current: &impl Interface) -> Check<()> {
+        let identity = current.cast::<IUnknown>().map_err(|_| "view identity")?;
+        match &self.0 {
+            Some(original) if original.as_raw() != identity.as_raw() => {
+                return Err("active view replaced");
+            }
+            Some(_) => (),
+            None => self.0 = Some(identity),
+        }
+        Ok(())
     }
-    Ok(())
 }
 
-fn read(top: HWND, pid: u32, overlay: bool, level: LabLevel) -> Check<Shell> {
+fn read(top: HWND, pid: u32, overlay: bool, level: LabLevel, pinned: &mut View) -> Check<Shell> {
     // SAFETY: STA initialized by the caller. All COM objects are local and
     // dropped before CoUninitialize. No strings from UIA are used as paths.
     unsafe {
@@ -91,6 +110,7 @@ fn read(top: HWND, pid: u32, overlay: bool, level: LabLevel) -> Check<Shell> {
             .QueryService(&SID_STopLevelBrowser)
             .map_err(|_| "Shell browser")?;
         let active = host.QueryActiveShellView().map_err(|_| "active view")?;
+        pinned.check(&active)?;
         let child = active.GetWindow().map_err(|_| "view HWND")?;
         let mut owner = 0;
         if !IsChild(top, child).as_bool()
@@ -174,14 +194,18 @@ fn read(top: HWND, pid: u32, overlay: bool, level: LabLevel) -> Check<Shell> {
         {
             return Err("view changed");
         }
-        same_view(&active, &latest)?;
+        pinned.check(&latest)?;
         // The same view can navigate in place. Resolve the parent from the
         // just-queried active view, never via the earlier IFolderView.
         check_location()?;
         let current_view: IFolderView = latest.cast().map_err(|_| "recheck folder view")?;
         let current: IPersistFolder2 = current_view.GetFolder().map_err(|_| "recheck folder")?;
         let end = Pidl::new(current.GetCurFolder().map_err(|_| "recheck parent")?)?;
-        if !level.parent_matches(&end.path()?) || GetForegroundWindow() != top {
+        if !level.parent_matches(&end.path()?)
+            || browser.HWND().map_err(|_| "browser HWND")?.0 != top.0 as isize
+            || windows.Count().map_err(|_| "window count")? != 1
+            || GetForegroundWindow() != top
+        {
             return Err("lab parent changed");
         }
         Ok(Shell {
@@ -194,71 +218,350 @@ fn read(top: HWND, pid: u32, overlay: bool, level: LabLevel) -> Check<Shell> {
         })
     }
 }
-// One OS thread per trial. Never keep an STA or its interfaces alive
-// across a blocking channel wait. The MTA sends only one request at a time.
-use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+
+// These are two distinct unnamed events, one per consumer. Only one
+// request can be outstanding, so auto-reset does not lose a wakeup.
+pub(super) fn wake_event() -> Check<Arc<OwnedHandle>> {
+    // SAFETY: transfer ownership of a newly created non-inheritable event once.
+    unsafe {
+        let event = CreateEventW(None, false, false, None).map_err(|_| "wake event")?;
+        Ok(Arc::new(OwnedHandle::from_raw_handle(event.0)))
+    }
+}
+
+struct Apartment;
+impl Apartment {
+    fn enter() -> Check<Self> {
+        // SAFETY: this dedicated thread has no previous COM initialization.
+        unsafe {
+            if SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
+                .0
+                .is_null()
+            {
+                return Err("STA DPI");
+            }
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED)
+                .ok()
+                .map_err(|_| "STA initialization")?;
+        }
+        Ok(Self)
+    }
+}
+impl Drop for Apartment {
+    fn drop(&mut self) {
+        // SAFETY: the guard and all its COM clients stay in the same scope on this STA.
+        unsafe { CoUninitialize() }
+    }
+}
+
+fn pump() -> Check<()> {
+    // SAFETY: only this thread's queue is drained. Do not accept a sample
+    // through an unresolved backlog or after a shutdown request.
+    unsafe {
+        let mut msg = MSG::default();
+        for _ in 0..32 {
+            if !PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                return Ok(());
+            }
+            if msg.message == WM_QUIT {
+                return Err("STA quit");
+            }
+            if !msg.hwnd.is_invalid() {
+                DispatchMessageW(&msg);
+            }
+        }
+    }
+    Err("STA message backlog")
+}
+
+struct Request {
+    hwnd: isize,
+    pid: u32,
+    overlay: bool,
+    started: Instant,
+}
+impl Request {
+    fn remaining(started: Instant) -> Check<std::time::Duration> {
+        let time = MAX_AGE.saturating_sub(started.elapsed());
+        if time.is_zero() {
+            Err("geometry expired")
+        } else {
+            Ok(time)
+        }
+    }
+}
+
+fn serve(
+    work: Receiver<Request>,
+    wake: &OwnedHandle,
+    reply: &SyncSender<Check<Shell>>,
+    mut sample: impl FnMut(&mut View, Request) -> Check<Shell>,
+) -> Check<()> {
+    let _sta = Apartment::enter()?;
+    // Reverse drop order releases the identity before CoUninitialize.
+    let mut pinned = View::default();
+    let handles = [HANDLE(wake.as_raw_handle())];
+    loop {
+        // SAFETY: wake remains owned for the entire call. Windows can
+        // deliver COM messages while the MTA is collecting UIA properties.
+        let state = unsafe {
+            MsgWaitForMultipleObjectsEx(Some(&handles), 1000, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
+        };
+        pump()?;
+        if state.0 == WAIT_OBJECT_0.0 + 1 {
+            continue;
+        }
+        if state == WAIT_TIMEOUT {
+            return Err("STA idle timeout");
+        }
+        if state != WAIT_OBJECT_0 {
+            return Err("STA wait");
+        }
+        let Ok(request) = work.try_recv() else {
+            return Ok(());
+        };
+        let started = request.started;
+        Request::remaining(started)?;
+        let result = sample(&mut pinned, request)?;
+        pump()?;
+        Request::remaining(started)?;
+        if reply.try_send(Ok(result)).is_err() {
+            return Ok(());
+        }
+    }
+}
+
+// One caller, one bounded request, no retries after any failure. A timed-out
+// worker may still be inside COM. Never join it or reuse its response channel.
 pub struct Worker {
-    request: SyncSender<(isize, u32, bool)>,
+    request: Option<SyncSender<Request>>,
     response: Receiver<Check<Shell>>,
+    wake: Arc<OwnedHandle>,
 }
 impl Worker {
     pub fn new(level: LabLevel) -> Check<Self> {
-        let (request, work) = sync_channel::<(isize, u32, bool)>(1);
+        Self::spawn(move |view, r| read(HWND(r.hwnd as *mut _), r.pid, r.overlay, level, view))
+    }
+    fn spawn(
+        sample: impl FnMut(&mut View, Request) -> Check<Shell> + Send + 'static,
+    ) -> Check<Self> {
+        let (request, work) = sync_channel(1);
         let (reply, response) = sync_channel(1);
+        let wake = wake_event()?;
+        let event = Arc::clone(&wake);
         std::thread::Builder::new()
             .spawn(move || {
-                while let Ok((hwnd, pid, overlay)) = work.recv() {
-                    if reply.send(sample(hwnd, pid, overlay, level)).is_err() {
-                        break;
-                    }
+                if let Err(reason) = serve(work, &event, &reply, sample) {
+                    let _ = reply.try_send(Err(reason));
                 }
             })
             .map_err(|_| "STA worker")?;
-        Ok(Self { request, response })
+        Ok(Self {
+            request: Some(request),
+            response,
+            wake,
+        })
     }
-    pub fn sample(&self, hwnd: isize, pid: u32, overlay: bool) -> Check<Shell> {
-        self.request
-            .try_send((hwnd, pid, overlay))
-            .map_err(|_| "STA unavailable")?;
-        self.response
-            .recv_timeout(folder_meter::binding::MAX_AGE)
-            .map_err(|_| "STA timeout or failure")?
+    fn signal(&self) -> Check<()> {
+        // SAFETY: self retains a reference to the event even after a timeout.
+        unsafe { SetEvent(HANDLE(self.wake.as_raw_handle())) }.map_err(|_| "STA signal")
     }
-}
-
-fn sample(hwnd: isize, pid: u32, overlay: bool, level: LabLevel) -> Check<Shell> {
-    // SAFETY: dedicated worker, balanced per-request initialization.
-    unsafe {
-        if SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
-            .0
-            .is_null()
-        {
-            return Err("STA DPI");
+    fn close(&mut self) {
+        if self.request.take().is_some() {
+            let _ = self.signal();
         }
-        CoInitializeEx(None, COINIT_APARTMENTTHREADED)
-            .ok()
-            .map_err(|_| "STA initialization")?;
-        let result = read(HWND(hwnd as *mut _), pid, overlay, level);
-        CoUninitialize();
+    }
+    pub fn sample(
+        &mut self,
+        hwnd: isize,
+        pid: u32,
+        overlay: bool,
+        started: Instant,
+    ) -> Check<Shell> {
+        let result = self.exchange(Request {
+            hwnd,
+            pid,
+            overlay,
+            started,
+        });
+        if result.is_err() {
+            self.close();
+        }
         result
     }
+    fn exchange(&self, request: Request) -> Check<Shell> {
+        let tx = self.request.as_ref().ok_or("STA retired")?;
+        let started = request.started;
+        Request::remaining(started)?;
+        tx.try_send(request).map_err(|_| "STA unavailable")?;
+        self.signal()?;
+        let result = self
+            .response
+            .recv_timeout(Request::remaining(started)?)
+            .map_err(|_| "STA timeout or failure")??;
+        Request::remaining(started)?;
+        Ok(result)
+    }
+}
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.close();
+    }
 }
 
-#[test]
-fn native_view_check_rejects_replacement_in_same_apartment() {
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{sync::mpsc::RecvTimeoutError, time::Duration};
     use windows::Win32::UI::Accessibility::{CUIAutomation8, IUIAutomation2};
-    // SAFETY: fresh STA. Use two local COM objects, no Explorer or desktop.
-    unsafe {
-        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
-        {
+
+    // Test only. No ShellWindows activation, no live HWND and no desktop search.
+    fn local_object() -> IUnknown {
+        // SAFETY: the calling worker has already entered its STA.
+        unsafe {
             let api: IUIAutomation2 =
                 CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER).unwrap();
-            let first = api.CreateCacheRequest().unwrap();
-            let alias = first.cast::<windows::core::IUnknown>().unwrap();
-            let next = api.CreateCacheRequest().unwrap();
-            assert_eq!(same_view(&first, &alias), Ok(()));
-            assert_eq!(same_view(&first, &next), Err("active view replaced"));
+            api.CreateCacheRequest().unwrap().cast().unwrap()
         }
-        CoUninitialize();
+    }
+
+    fn same_layout() -> Shell {
+        Shell {
+            level: LabLevel::ROOT,
+            view: 7,
+            bounds: Bounds::default(),
+            columns: 2,
+            size_column: 1,
+            origins: [(0, 0); 3],
+        }
+    }
+
+    fn capture(worker: &mut Worker) -> Check<Shell> {
+        worker.sample(7, 42, true, Instant::now())
+    }
+
+    #[test]
+    fn native_view_check_rejects_replacement_in_same_apartment() {
+        let _sta = Apartment::enter().unwrap();
+        let mut pinned = View::default();
+        let first = local_object();
+        let alias = first
+            .cast::<windows::Win32::UI::Accessibility::IUIAutomationCacheRequest>()
+            .unwrap();
+        let next = local_object();
+        pinned.check(&first).unwrap();
+        pinned.check(&alias).unwrap();
+        assert_eq!(pinned.check(&next), Err("active view replaced"));
+    }
+
+    #[test]
+    fn native_replacement_between_shell_reads_retires_the_trial() {
+        for replace_at in [2, 3, 4] {
+            let mut index = 0;
+            let mut w = Worker::spawn(move |view, _| {
+                index += 1;
+                let identity = if index == 1 || index == replace_at {
+                    local_object()
+                } else {
+                    view.0.as_ref().unwrap().clone()
+                };
+                view.check(&identity)?;
+                Ok(same_layout())
+            })
+            .unwrap();
+            for _ in 1..replace_at {
+                assert_eq!(capture(&mut w), Ok(same_layout()));
+            }
+            assert_eq!(capture(&mut w), Err("active view replaced"));
+            assert_eq!(capture(&mut w), Err("STA retired"));
+        }
+        println!("LAB_STA replacement_at=2,3,4 retries=0");
+    }
+
+    #[test]
+    fn native_sta_closes_on_quit_or_backlog_before_reply() {
+        use windows::Win32::System::Threading::GetCurrentThreadId;
+        for quit in [true, false] {
+            let mut w = Worker::spawn(move |_, _| {
+                // SAFETY: post only to this test STA's own queue.
+                unsafe {
+                    if quit {
+                        PostQuitMessage(0);
+                    } else {
+                        for _ in 0..32 {
+                            PostThreadMessageW(GetCurrentThreadId(), WM_NULL, WPARAM(0), LPARAM(0))
+                                .unwrap();
+                        }
+                    }
+                }
+                Ok(same_layout())
+            })
+            .unwrap();
+            assert_eq!(
+                capture(&mut w),
+                Err(if quit {
+                    "STA quit"
+                } else {
+                    "STA message backlog"
+                })
+            );
+            assert_eq!(capture(&mut w), Err("STA retired"));
+        }
+        println!("LAB_STA quit=blocked backlog=blocked");
+    }
+
+    #[test]
+    fn native_sta_timeout_and_expired_capture_never_reuse_a_reply() {
+        let mut expired = Worker::spawn(|_, _| panic!("expired request sent")).unwrap();
+        assert_eq!(
+            expired.sample(7, 42, true, Instant::now() - MAX_AGE),
+            Err("geometry expired")
+        );
+        assert_eq!(capture(&mut expired), Err("STA retired"));
+
+        let (resume, wait) = sync_channel(1);
+        let mut first = true;
+        let mut w = Worker::spawn(move |_, _| {
+            if !std::mem::take(&mut first) {
+                wait.recv_timeout(Duration::from_secs(3)).unwrap();
+            }
+            Ok(same_layout())
+        })
+        .unwrap();
+        assert_eq!(capture(&mut w), Ok(same_layout()));
+        let started = Instant::now();
+        assert!(matches!(
+            w.sample(7, 42, true, started),
+            Err("STA timeout or failure" | "geometry expired")
+        ));
+        // Make the delayed reply unambiguously late even with timer rounding.
+        std::thread::sleep(MAX_AGE.saturating_sub(started.elapsed()) + Duration::from_millis(1));
+        resume.send(()).unwrap();
+        assert_eq!(
+            w.response.recv_timeout(Duration::from_secs(2)).unwrap(),
+            Err("geometry expired")
+        );
+        assert_eq!(capture(&mut w), Err("STA retired"));
+        println!("LAB_STA expired=blocked late_reply=discarded");
+    }
+
+    #[test]
+    fn native_sta_keeps_one_identity_and_wakes_on_close() {
+        let mut w = Worker::spawn(|view, _| {
+            let identity = view.0.clone().unwrap_or_else(local_object);
+            view.check(&identity)?;
+            Ok(same_layout())
+        })
+        .unwrap();
+        for _ in 0..64 {
+            assert_eq!(capture(&mut w), Ok(same_layout()));
+        }
+        w.close();
+        assert_eq!(
+            w.response.recv_timeout(Duration::from_secs(2)),
+            Err(RecvTimeoutError::Disconnected)
+        );
+        assert_eq!(capture(&mut w), Err("STA retired"));
+        println!("LAB_STA unchanged=64 shutdown=disconnected");
     }
 }
