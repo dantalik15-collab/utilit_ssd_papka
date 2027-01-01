@@ -413,16 +413,15 @@ impl Drop for Worker {
 mod tests {
     use super::*;
     use std::{sync::mpsc::RecvTimeoutError, time::Duration};
-    use windows::Win32::UI::Accessibility::{CUIAutomation8, IUIAutomation2};
 
-    // Test only. No ShellWindows activation, no live HWND and no desktop search.
+    // An independent COM object per simulated view. Keep UI Automation
+    // out of the STA just as in production. No files or windows are used.
     fn local_object() -> IUnknown {
-        // SAFETY: the calling worker has already entered its STA.
-        unsafe {
-            let api: IUIAutomation2 =
-                CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER).unwrap();
-            api.CreateCacheRequest().unwrap().cast().unwrap()
-        }
+        // SAFETY: null input creates a new, empty stream owned by this STA.
+        unsafe { SHCreateMemStream(None) }
+            .expect("test stream")
+            .cast()
+            .unwrap()
     }
 
     fn same_layout() -> Shell {
@@ -445,9 +444,7 @@ mod tests {
         let _sta = Apartment::enter().unwrap();
         let mut pinned = View::default();
         let first = local_object();
-        let alias = first
-            .cast::<windows::Win32::UI::Accessibility::IUIAutomationCacheRequest>()
-            .unwrap();
+        let alias = first.cast::<IStream>().unwrap();
         let next = local_object();
         pinned.check(&first).unwrap();
         pinned.check(&alias).unwrap();
@@ -476,6 +473,22 @@ mod tests {
             assert_eq!(capture(&mut w), Err("STA retired"));
         }
         println!("LAB_STA replacement_at=2,3,4 retries=0");
+    }
+
+    #[test]
+    fn native_sta_retires_on_provider_error() {
+        let mut w = Worker::spawn(|view, _| {
+            if view.0.is_some() {
+                return Err("provider read failed");
+            }
+            view.check(&local_object())?;
+            Ok(same_layout())
+        })
+        .unwrap();
+        assert_eq!(capture(&mut w), Ok(same_layout()));
+        assert_eq!(capture(&mut w), Err("provider read failed"));
+        assert_eq!(capture(&mut w), Err("STA retired"));
+        println!("LAB_STA provider_error=blocked");
     }
 
     #[test]
