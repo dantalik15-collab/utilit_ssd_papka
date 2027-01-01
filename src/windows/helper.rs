@@ -2,6 +2,7 @@
 //! Never launch an arbitrary path, attach to an existing process or retry
 //! without the required attributes.
 use crate::common::Owned;
+use folder_meter::lab::recovery::{Demand, Role as Module, Step, Supervisor, Ticket};
 use std::{
     fs::File,
     io::{self, Read, Write},
@@ -17,9 +18,13 @@ use windows::{
     Win32::{
         Foundation::*,
         System::{
-            JobObjects::*, Pipes::CreatePipe,
-            SystemServices::PROCESS_MITIGATION_CHILD_PROCESS_POLICY, Threading::*,
-            WindowsProgramming::PROCESS_CREATION_CHILD_PROCESS_RESTRICTED,
+            JobObjects::*,
+            Pipes::CreatePipe,
+            SystemServices::PROCESS_MITIGATION_CHILD_PROCESS_POLICY,
+            Threading::*,
+            WindowsProgramming::{
+                PROCESS_CREATION_CHILD_PROCESS_RESTRICTED, QueryUnbiasedInterruptTime,
+            },
         },
     },
     core::{BOOL, PCWSTR, PWSTR},
@@ -226,7 +231,10 @@ pub fn check_policy() {
     }
 }
 
-fn receive<const N: usize>(mut pipe: impl Read + Send + 'static) -> io::Result<[u8; N]> {
+fn receive<const N: usize>(
+    mut pipe: impl Read + Send + 'static,
+    seconds: u64,
+) -> io::Result<[u8; N]> {
     let (tx, rx) = mpsc::sync_channel(1);
     std::thread::spawn(move || {
         let mut packet = [0; N];
@@ -238,13 +246,13 @@ fn receive<const N: usize>(mut pipe: impl Read + Send + 'static) -> io::Result<[
             println!("{}", String::from_utf8_lossy(&diagnostics));
         }
     });
-    rx.recv_timeout(Duration::from_secs(10))
+    rx.recv_timeout(Duration::from_secs(seconds))
         .expect("handshake timeout")
 }
 
 impl Renderer {
     pub fn packet<const N: usize>(&self) -> [u8; N] {
-        receive(self.requests.try_clone().unwrap()).unwrap_or_else(|e| {
+        receive(self.requests.try_clone().unwrap(), 10).unwrap_or_else(|e| {
             let mut code = 0;
             // SAFETY: both handles are held for the duration of this query.
             unsafe {
@@ -282,6 +290,92 @@ pub fn finish(child: Renderer, message: &[u8]) -> String {
     }
     assert_eq!(code, 0, "{log}");
     log
+}
+
+pub fn active_time() -> Duration {
+    let mut ticks = 0;
+    // SAFETY: local output receives the awake time in 100 ns units.
+    assert!(unsafe { QueryUnbiasedInterruptTime(&mut ticks) }.as_bool());
+    Duration::from_millis(ticks / 10_000)
+}
+
+// Waits run only in the isolated test controller. An independent helper
+// remains blocked on its own input until we close it normally.
+pub fn recover_stalled() -> (Supervisor, Ticket) {
+    let other = launch(false);
+    let _ = other.packet::<{ folder_meter::lab::delivery::REQUEST }>();
+    let mut guard = Supervisor::new(Module::Shell);
+    let started = active_time();
+    let first = guard.start(started, Demand::Automatic).unwrap();
+    let stalled = launch(true);
+    assert_eq!(stalled.packet::<1>(), [1]);
+    let Renderer {
+        input,
+        _job: job,
+        process,
+        ..
+    } = stalled;
+    let wait = |ms| {
+        // SAFETY: keep the original process handle throughout shutdown.
+        unsafe { WaitForSingleObject(process.0, ms) }
+    };
+    let mut input = Some(input);
+    let mut stopped = None;
+    loop {
+        let now = active_time();
+        match guard.poll(first, now) {
+            Step::Wait(left) => {
+                let ms = u32::try_from(left.as_millis()).unwrap();
+                assert_eq!(wait(ms), WAIT_TIMEOUT);
+            }
+            Step::Stop => {
+                assert!(!guard.accepts(first, now));
+                assert!(stopped.replace(now).is_none());
+                drop(input.take().unwrap());
+            }
+            Step::CloseJob => break,
+            step => panic!("unexpected shell action {step:?}"),
+        }
+    }
+    let closing = active_time();
+    let stopped = stopped.unwrap();
+    assert!(stopped - started >= Duration::from_secs(3));
+    assert!(closing - stopped >= Duration::from_secs(3));
+    assert_eq!(wait(0), WAIT_TIMEOUT);
+    let before_close = Instant::now();
+    drop(job);
+    assert!(guard.start(active_time(), Demand::Manual).is_none());
+    assert_eq!(wait(STOP_MS), WAIT_OBJECT_0);
+    let close_us = before_close.elapsed().as_micros();
+    let confirmed = active_time();
+    assert!(guard.exited(first, confirmed, false));
+    assert!(guard.start(confirmed, Demand::Automatic).is_none());
+    // SAFETY: this is the other helper's original handle, still owned here.
+    assert_eq!(
+        unsafe { WaitForSingleObject(other.process.0, 0) },
+        WAIT_TIMEOUT
+    );
+    assert!(finish(other, &[]).contains("LAB_PIPE_CLOSED"));
+    let delay = Duration::from_secs(1);
+    while let Some(left) = delay.checked_sub(active_time() - confirmed) {
+        if left.is_zero() {
+            break;
+        }
+        std::thread::sleep(left);
+    }
+    let now = active_time();
+    let fresh = guard.start(now, Demand::Automatic).unwrap();
+    assert_ne!(first, fresh);
+    assert!(!guard.accepts(first, now));
+    assert!(!guard.exited(first, now, false));
+    assert!(guard.accepts(fresh, now));
+    println!(
+        "LAB_RECOVERY stall_ms={} grace_ms={} close_us={close_us} retry_ms={} peer_alive=1 stale=0",
+        (stopped - started).as_millis(),
+        (closing - stopped).as_millis(),
+        (now - confirmed).as_millis()
+    );
+    (guard, fresh)
 }
 
 // Controller exits without dropping its job or closing the pipes explicitly.
@@ -333,7 +427,7 @@ pub fn supervise() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let ready = receive::<8>(owner.stderr.take().unwrap()).expect("owner handshake");
+    let ready = receive::<8>(owner.stderr.take().unwrap(), 30).expect("owner handshake");
     assert_eq!(&ready[..4], b"JOB1", "controller failed, {ready:?}");
     let pid = u32::from_le_bytes(ready[4..].try_into().unwrap());
     // SAFETY: the owner still holds the original handle and is waiting for

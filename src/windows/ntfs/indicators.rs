@@ -473,6 +473,7 @@ fn native_private_pipe_delivers_only_a_complete_nested_snapshot() {
     assert!(one > 0);
     assert_eq!(three, 3 * one);
     let root = f.handle();
+    let (mut guard, ticket) = helper::recover_stalled();
     let (child, request) = start();
     let mut builder = Builder::lab();
     let (session, rows) = cold(&root, None, Some(&mut builder), |_| {}).unwrap();
@@ -480,7 +481,10 @@ fn native_private_pipe_delivers_only_a_complete_nested_snapshot() {
         panic!("missing full report");
     };
     let response = request.reply(&snapshot).unwrap();
+    assert!(guard.accepts(ticket, helper::active_time()));
     let log = helper::finish(child, &response);
+    assert!(guard.accepts(ticket, helper::active_time()));
+    assert!(guard.exited(ticket, helper::active_time(), true));
     assert!(
         log.contains("LAB_PIPE_RENDERED") && !log.contains("LAB_PIPE_CLOSED"),
         "{log}"
