@@ -6,6 +6,8 @@ use windows::Win32::System::Threading::THREAD_MODE_BACKGROUND_END;
 
 const COUNT: u32 = 100_000;
 
+type Detail = (&'static str, Duration, Instant);
+
 // Only the isolated flat test opts in. Record instants on its scanner
 // thread and defer all formatting and printing until after the scan.
 thread_local! {
@@ -15,7 +17,7 @@ thread_local! {
     pub(super) static EXTRA_READS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static TRACE: std::cell::RefCell<Option<Vec<(&'static str, Instant)>>> =
         const { std::cell::RefCell::new(None) };
-    static DETAILS: std::cell::RefCell<Option<Vec<(&'static str, Duration)>>> =
+    static DETAILS: std::cell::RefCell<Option<Vec<Detail>>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -25,7 +27,7 @@ pub(super) fn detail(slot: usize) -> impl FnMut(&'static str) {
     move |stage| {
         if let Some(start) = previous {
             let now = Instant::now();
-            DETAILS.with_borrow_mut(|d| d.as_mut().unwrap().push((stage, now - start)));
+            DETAILS.with_borrow_mut(|d| d.as_mut().unwrap().push((stage, now - start, now)));
             previous = Some(now);
         }
     }
@@ -147,6 +149,24 @@ pub(super) fn run(hosted: bool) {
         assert_eq!(snapshot.folders()[1].direct(), expected);
         refresh = snapshot.refresh_schedule();
         drop(snapshot);
+        let details = DETAILS.take().unwrap();
+        let events = TRACE.take().unwrap();
+        let mut hits = [Duration::ZERO; 40];
+        if pass == "flat_r5" {
+            // Same live observation. Keep extra samples out of the original
+            // timing intervals and never revisit a file or a directory page.
+            ITEM_OPENS.set(0);
+            LISTING_OPENS.set(0);
+            PINNED_OPENS.set([0, 0]);
+            for hit in &mut hits {
+                let t = Instant::now();
+                let cached = session.cached().unwrap();
+                *hit = t.elapsed();
+                assert_eq!(cached, Some(rows));
+            }
+            assert_eq!(PINNED_OPENS.get(), [0, 40]);
+            assert_eq!((ITEM_OPENS.get(), LISTING_OPENS.get()), (0, 0));
+        }
         if pass == "flat_first" {
             let path = files.path(COUNT - 1);
             let before = Fixture::allocation(&path);
@@ -178,10 +198,22 @@ pub(super) fn run(hosted: bool) {
             "LAB_PAGE {pass} attempt=1 request={bytes} ns={}",
             read.as_nanos()
         );
-        for (stage, duration) in DETAILS.take().unwrap() {
+        if pass == "flat_r5" {
+            hits.sort_unstable();
+            println!(
+                "LAB_HITS n=40 wide_reopens=40 listings=0 files=0 min_ns={} median_ns={} p95_ns={} max_ns={}",
+                hits[0].as_nanos(),
+                (hits[19] + hits[20]).as_nanos() / 2,
+                hits[37].as_nanos(),
+                hits[39].as_nanos()
+            );
+        }
+        if resets == 0 {
+            lifetimes(pass, &details, report.wall, cache_us);
+        }
+        for (stage, duration, _) in details {
             println!("LAB_ROOT {pass} stage={stage} ns={}", duration.as_nanos());
         }
-        let events = TRACE.take().unwrap();
         let (events, warm) = events.split_at(events.len() - 4);
         assert_eq!(
             warm.iter().map(|e| e.0).collect::<Vec<_>>(),
@@ -340,6 +372,43 @@ pub(super) fn run(hosted: bool) {
     drop(f);
     assert!(!temp.try_exists().unwrap());
     println!("LAB_FLAT cleanup=ok");
+}
+
+// The lifetime of a handle includes other work. Measure from return of
+// the open to the start of close. Never add it to the elapsed scan time.
+fn lifetimes(pass: &str, details: &[Detail], scan: Duration, cache_us: u128) {
+    let pick = |label| details.iter().filter(move |e| e.0 == label);
+    let mut opens = pick("open_metadata");
+    let watched = opens.nth(1).unwrap();
+    let final_open = opens.next().unwrap();
+    let cache_open = opens.next().unwrap();
+    assert!(opens.next().is_none());
+    let mut batches = pick("close_batch");
+    let final_close = batches.next().unwrap();
+    let cache_close = batches.next().unwrap();
+    assert!(batches.next().is_none());
+    let listing = pick("listing").next().unwrap();
+    let list_close = pick("close_listing").next().unwrap();
+    let meta_close = pick("close_metadata").next().unwrap();
+    let held = |a: &Detail, b: &Detail| (b.2 - b.1).checked_duration_since(a.2).unwrap();
+    let meta = held(watched, meta_close);
+    let cursor = held(listing, list_close);
+    let confirm = held(final_open, final_close);
+    let cache = held(cache_open, cache_close);
+    assert!(cursor + list_close.1 <= meta);
+    assert!(meta + meta_close.1 + confirm + final_close.1 <= scan);
+    assert!((cache_open.1 + cache + cache_close.1).as_micros() <= cache_us);
+    println!(
+        "LAB_LIFETIME {pass} metadata_ns={} listing_ns={} listing_close_ns={} metadata_close_ns={} final_until_drop_ns={} final_drop_ns={} cache_until_drop_ns={} cache_drop_ns={}",
+        meta.as_nanos(),
+        cursor.as_nanos(),
+        list_close.1.as_nanos(),
+        meta_close.1.as_nanos(),
+        confirm.as_nanos(),
+        final_close.1.as_nanos(),
+        cache.as_nanos(),
+        cache_close.1.as_nanos()
+    );
 }
 
 // Exercise all six orderings so each pause occupies every position twice.

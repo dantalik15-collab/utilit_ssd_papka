@@ -327,7 +327,13 @@ impl Branch {
                 let frame = self.stack.last_mut().ok_or("lost cursor")?;
                 if !frame.refill(root)? {
                     frame.validate(s.volume)?;
+                    #[cfg(test)]
+                    let mut close = (root && frame.node == 1).then(|| flat::detail(0));
                     self.spare = self.stack.pop().map(|old| old.page);
+                    #[cfg(test)]
+                    if let Some(record) = &mut close {
+                        record("close_listing");
+                    }
                     continue;
                 }
                 if peek
@@ -568,7 +574,7 @@ impl<'a> Session<'a> {
     }
     // Check once per directory page and before delivery, not for each file.
     fn boundary(&self) -> Check<()> {
-        check_cancelled(self.stop)?;
+        check_budget(self.stop, self.started)?;
         if let Some(expected) = self.target {
             volume::verify(expected)?;
         }
@@ -591,6 +597,17 @@ impl<'a> Session<'a> {
     fn read(&mut self, ready: impl FnMut(usize, Reading)) -> Check<([Reading; 3], bool)> {
         self.read_into(Schedule::default(), ready, None, &mut |_| {})
     }
+    // Final validation and cache hits both require fresh handles. Release
+    // all three before the caller's final check of the watch and parent.
+    fn recheck_roots(&self) -> Check<()> {
+        let handles = confirm_roots(&self.folder, self.volume, &self.anchors, || self.check())?;
+        #[cfg(test)]
+        let mut detail = flat::detail(0);
+        drop(handles);
+        #[cfg(test)]
+        detail("close_batch");
+        Ok(())
+    }
     /// A renderer must never start a fresh traversal to replace a lost hit.
     /// Any failed validation consumes this session's cache permanently.
     fn cached(&mut self) -> Check<Option<[Reading; 3]>> {
@@ -600,7 +617,7 @@ impl<'a> Session<'a> {
         if hit.is_some() {
             #[cfg(test)]
             flat::mark("cache_lookup");
-            confirm_roots(&self.folder, self.volume, &self.anchors, || self.check())?;
+            self.recheck_roots()?;
             #[cfg(test)]
             flat::mark("cache_roots");
             self.boundary()?;
@@ -616,7 +633,7 @@ impl<'a> Session<'a> {
         self.confirmed = Default::default();
         self.watch = Watch::for_discovery(&self.folder)?;
         self.boundary()?;
-        confirm_roots(&self.folder, self.volume, &self.anchors, || self.check())?;
+        self.recheck_roots()?;
         let mut remaining = 256;
         'roots: for (i, &entry) in self.anchors.iter().enumerate() {
             self.boundary()?;
@@ -762,7 +779,7 @@ impl<'a> Session<'a> {
         self.entered_directory = entered;
         let rows = rows?;
         self.check()?;
-        confirm_roots(&self.folder, self.volume, &self.anchors, || self.check())?;
+        self.recheck_roots()?;
         self.boundary()?;
         cache.save(start, rows);
         self.cache = Some(cache);
@@ -861,10 +878,29 @@ fn scan_session<'a>(
     Err("unstable tree")
 }
 
-pub fn measure() -> Check<()> {
+enum Output {
+    Report(Builder),
+    Text,
+    CacheProbe,
+}
+
+impl Output {
+    fn outline(&mut self) -> Option<&mut Builder> {
+        match self {
+            Self::Report(builder) => Some(builder),
+            Self::Text | Self::CacheProbe => None,
+        }
+    }
+}
+
+pub fn measure(check_cache: bool) -> Check<()> {
     scan_lab(
         Schedule::default(),
-        None,
+        if check_cache {
+            Output::CacheProbe
+        } else {
+            Output::Text
+        },
         &mut |_| {},
         &UNINTERRUPTED,
         &mut |_| {},
@@ -877,11 +913,18 @@ pub fn report(
     stop: &AtomicBool,
     progress: &mut dyn FnMut(u32),
 ) -> Check<Outcome> {
-    scan_lab(schedule, Some(Builder::lab()), emit, stop, progress)?.ok_or("missing report")
+    scan_lab(
+        schedule,
+        Output::Report(Builder::lab()),
+        emit,
+        stop,
+        progress,
+    )?
+    .ok_or("missing report")
 }
 fn scan_lab(
     schedule: Schedule,
-    mut outline: Option<Builder>,
+    mut output: Output,
     emit: &mut dyn FnMut(folder_meter::progress::Change),
     stop: &AtomicBool,
     progress: &mut dyn FnMut(u32),
@@ -892,10 +935,10 @@ fn scan_lab(
     let started = Instant::now();
     check_cancelled(stop)?;
     let (target, root) = checked_lab_root(|| check_budget(stop, started))?;
-    let console = outline.is_none();
+    let console = !matches!(output, Output::Report(_));
     // Drive verification and all retries consume the same deadline.
     let session = Session::start_matching(&root, Some(target), stop, started, None)?;
-    let (session, rows) = scan_session(session, schedule, outline.as_mut(), progress, |event| {
+    let (session, rows) = scan_session(session, schedule, output.outline(), progress, |event| {
         emit(event);
         if !console {
             return;
@@ -917,27 +960,29 @@ fn scan_lab(
         };
         println!("+{:?}  {}  {text}", started.elapsed(), NAMES[i]);
     })?;
-    finish_scan(session, rows, outline)
+    finish_scan(session, rows, output)
 }
 
 fn finish_scan(
     mut session: Session<'_>,
     rows: [Reading; 3],
-    outline: Option<Builder>,
+    output: Output,
 ) -> Check<Option<Outcome>> {
-    if let Some(builder) = outline {
+    if let Output::Report(builder) = output {
         let report = builder.finish_report(rows)?;
         return session.finish(Some(report));
     }
-    // read_into already confirmed all three roots. Only --tree-d measures a
-    // second lookup. A diagnostic cache miss must never start another scan.
-    if rows.iter().all(|r| matches!(r.size, Size::Complete(_))) {
+    // read_into already re-opened every root by name. A second lookup is
+    // diagnostic only. Never fall back to a scan on a missing cache entry.
+    if matches!(output, Output::CacheProbe)
+        && rows.iter().all(|r| matches!(r.size, Size::Complete(_)))
+    {
         let now = Instant::now();
         if session.cached()? != Some(rows) {
             return Err("cache mismatch");
         }
         println!(
-            "Повтор с проверкой корня без обхода потомков за {:?}",
+            "Повтор с проверкой трёх папок без обхода потомков за {:?}",
             now.elapsed()
         );
     }
@@ -2118,42 +2163,89 @@ mod tests {
         let path = f.branch(0).join("item-final.bin");
         f.write(path.clone(), 8192);
         let root = f.handle();
-        for console in [false, true] {
-            let mut outline = (!console).then(Builder::lab);
-            let (session, rows) = cold(&root, None, outline.as_mut(), |_| {}).unwrap();
+        let outputs = || {
+            [
+                Output::Report(Builder::lab()),
+                Output::Text,
+                Output::CacheProbe,
+            ]
+        };
+        for mut output in outputs() {
+            let report = matches!(output, Output::Report(_));
+            let probe = matches!(output, Output::CacheProbe);
+            let (session, rows) = cold(&root, None, output.outline(), |_| {}).unwrap();
             PINNED_OPENS.set([0, 0]);
             ITEM_OPENS.set(0);
-            let result = finish_scan(session, rows, outline).unwrap();
-            if console {
-                assert!(result.is_none());
-            } else {
+            LISTING_OPENS.set(0);
+            let result = finish_scan(session, rows, output).unwrap();
+            if report {
                 let Some(Outcome::Full(snapshot)) = result else {
                     panic!("missing full report")
                 };
                 assert_eq!(rows[0].size, Size::Complete(snapshot.folders()[1].total()));
+            } else {
+                assert!(result.is_none());
             }
-            assert_eq!(PINNED_OPENS.get()[1], u32::from(console));
-            assert_eq!(ITEM_OPENS.get(), 0);
+            assert_eq!(PINNED_OPENS.get()[1], u32::from(probe));
+            assert_eq!((ITEM_OPENS.get(), LISTING_OPENS.get()), (0, 0));
         }
         let (mut session, rows) = cold(&root, None, None, |_| {}).unwrap();
         session.cache = Some(Cache::default());
         ITEM_OPENS.set(0);
         assert_eq!(
-            finish_scan(session, rows, None).err(),
+            finish_scan(session, rows, Output::CacheProbe).err(),
             Some("cache mismatch")
         );
         assert_eq!(ITEM_OPENS.get(), 0);
-        let mut outline = Builder::lab();
-        let (session, rows) = cold(&root, None, Some(&mut outline), |_| {}).unwrap();
-        let mut writer = OpenOptions::new().append(true).open(path).unwrap();
-        writer.write_all(&[1; 4096]).unwrap();
-        drop(writer);
-        assert_eq!(session.watch.wait(2000), Err(super::super::watch::CHANGED));
-        assert_eq!(
-            finish_scan(session, rows, Some(outline)).err(),
-            Some(super::super::watch::CHANGED)
+        for mut output in outputs() {
+            let (session, rows) = cold(&root, None, output.outline(), |_| {}).unwrap();
+            let mut writer = OpenOptions::new().append(true).open(&path).unwrap();
+            writer.write_all(&[1; 4096]).unwrap();
+            drop(writer);
+            assert_eq!(session.watch.wait(2000), Err(super::super::watch::CHANGED));
+            assert_eq!(
+                finish_scan(session, rows, output).err(),
+                Some(super::super::watch::CHANGED)
+            );
+        }
+        println!(
+            "LAB_FINISH report_reopens=0 text_reopens=0 probe_reopens=1 cache_miss_rescans=0 late_write=rejected modes=3"
         );
-        println!("LAB_FINISH report_reopens=0 cache_miss_rescans=0 late_write=rejected");
+    }
+
+    #[test]
+    fn native_cache_reopen_cancelled_before_further_queries() {
+        static STOP: AtomicBool = AtomicBool::new(false);
+        let mut f = Fixture::create("cache-stop");
+        f.write(f.branch(0).join("item-cache.bin"), 8192);
+        let root = f.handle();
+        let (mut session, _) = cold_with(
+            &root,
+            None,
+            &STOP,
+            Schedule::default(),
+            None,
+            &mut |_| {},
+            |_| {},
+        )
+        .unwrap();
+        PINNED_OPENS.set([0, 0]);
+        LISTING_OPENS.set(0);
+        ITEM_OPENS.set(0);
+        AFTER_OPEN.set(Some(|| {
+            METADATA_READS.set(0);
+            STOP.store(true, Ordering::Release);
+        }));
+        assert_eq!(session.cached(), Err("scan cancelled"));
+        assert_eq!(PINNED_OPENS.get(), [0, 1]);
+        assert_eq!(
+            (METADATA_READS.get(), LISTING_OPENS.get(), ITEM_OPENS.get()),
+            (0, 0, 0)
+        );
+        assert_eq!(session.cached(), Err("session revoked"));
+        drop(session);
+        drop(root);
+        f.close_and_check();
     }
 
     #[test]
@@ -2259,7 +2351,8 @@ mod tests {
                 resets += usize::from(event.is_none());
             })
             .unwrap();
-            let Some(Outcome::Full(snapshot)) = finish_scan(session, rows, Some(builder)).unwrap()
+            let Some(Outcome::Full(snapshot)) =
+                finish_scan(session, rows, Output::Report(builder)).unwrap()
             else {
                 panic!("missing nested report")
             };
@@ -2343,7 +2436,8 @@ mod tests {
                     progress,
                     emit,
                 )?;
-                let Some(Outcome::Full(snapshot)) = finish_scan(session, rows, Some(builder))?
+                let Some(Outcome::Full(snapshot)) =
+                    finish_scan(session, rows, Output::Report(builder))?
                 else {
                     return Err("missing full report");
                 };

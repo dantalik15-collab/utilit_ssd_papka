@@ -36,6 +36,18 @@ fn report_level(
     folder_meter::lab::LabLevel::from_args(args)
 }
 
+#[cfg(any(windows, test))]
+fn tree_mode(mut args: impl Iterator<Item = std::ffi::OsString>) -> Option<bool> {
+    if args.next()? != "--tree-d" {
+        return None;
+    }
+    match args.next() {
+        None => Some(false),
+        Some(flag) if flag == "--check-cache" && args.next().is_none() => Some(true),
+        _ => None,
+    }
+}
+
 #[cfg(windows)]
 fn main() -> std::process::ExitCode {
     let flag = |name: &str| {
@@ -46,10 +58,10 @@ fn main() -> std::process::ExitCode {
     let branches = flag("--check-branches-d");
     let check = branches || flag("--check-d");
     let report = report_level(std::env::args_os().skip(1));
-    let tree = report.is_some() || flag("--tree-d");
-    if !check && !tree && !flag("--lab-d") {
+    let tree = tree_mode(std::env::args_os().skip(1));
+    if !check && report.is_none() && tree.is_none() && !flag("--lab-d") {
         eprintln!(
-            "Lab only. Read README.md before using --check-d, --check-branches-d, --lab-d, --tree-d or --report-d [--depth 0..20]."
+            "Lab only. Read README.md before using --check-d, --check-branches-d, --lab-d, --tree-d [--check-cache] or --report-d [--depth 0..20]."
         );
         return std::process::ExitCode::FAILURE;
     }
@@ -75,13 +87,13 @@ fn main() -> std::process::ExitCode {
         }
         return std::process::ExitCode::FAILURE;
     }
-    if tree {
+    if report.is_some() || tree.is_some() {
         println!("Тестовый снимок D:\\FolderMeterLab. До завершения данные предварительные.");
         let result = if let Some(level) = report {
             demo::run(Some((ntfs::tree::report, level)))
                 .map_err(|_| "отчёт остановлен или недоступен")
         } else {
-            common::with_timeout(ntfs::tree::measure, 15)
+            common::with_timeout(move || ntfs::tree::measure(tree == Some(true)), 15)
         };
         return match result {
             Ok(()) => std::process::ExitCode::SUCCESS,
@@ -128,5 +140,24 @@ fn depth_is_only_a_report_option() {
         r"--report-d D:\data",
     ] {
         assert_eq!(parse(invalid), None);
+    }
+}
+
+#[test]
+fn cache_check_requires_an_explicit_text_report() {
+    let parse = |s: &str| tree_mode(s.split_ascii_whitespace().map(Into::into));
+    assert_eq!(parse("--tree-d"), Some(false));
+    assert_eq!(parse("--tree-d --check-cache"), Some(true));
+    for args in [
+        "--check-cache",
+        "--check-cache --tree-d",
+        "--report-d --check-cache",
+        "--tree-d --check-cache --check-cache",
+        "--tree-d --check-cache --depth 0",
+        "--tree-d --depth 1",
+        r"--tree-d --check-cache D:\data",
+    ] {
+        assert_eq!(parse(args), None);
+        assert!(report_level(args.split_ascii_whitespace().map(Into::into)).is_none());
     }
 }
