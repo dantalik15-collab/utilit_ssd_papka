@@ -96,7 +96,7 @@ impl Frame {
         profile::page(page_start);
         #[cfg(test)]
         if let Some(started) = started {
-            flat::PAGE_TIME.set(Some((buffer.len(), started.elapsed())));
+            flat::PAGE_TIME.set(Some((buffer.len(), started.elapsed(), self.node)));
             flat::MEASURE.set(false);
         }
         match result {

@@ -144,6 +144,10 @@ pub(super) struct Report {
 }
 
 impl Report {
+    pub fn throttle(&self) -> Duration {
+        self.stats.throttle.total
+    }
+
     pub fn print(&self, pass: &str) {
         let s = &self.stats;
         let mut other = self.wall;

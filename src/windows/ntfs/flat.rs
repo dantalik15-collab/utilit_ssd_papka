@@ -11,7 +11,7 @@ const COUNT: u32 = 100_000;
 thread_local! {
     pub(super) static FULL_PAGE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(super) static MEASURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    pub(super) static PAGE_TIME: std::cell::Cell<Option<(usize, Duration)>> = const { std::cell::Cell::new(None) };
+    pub(super) static PAGE_TIME: std::cell::Cell<Option<(usize, Duration, usize)>> = const { std::cell::Cell::new(None) };
     pub(super) static EXTRA_READS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static TRACE: std::cell::RefCell<Option<Vec<(&'static str, Instant)>>> =
         const { std::cell::RefCell::new(None) };
@@ -122,7 +122,7 @@ pub(super) fn run(hosted: bool) {
         let scanned_bytes = expected;
         let scan_us = report.wall.as_micros();
         let small_us = small_us.unwrap();
-        let (bytes, read) = PAGE_TIME.take().unwrap();
+        let (bytes, read, _) = PAGE_TIME.take().unwrap();
         assert_eq!(rows.map(|r| r.visited), [COUNT, 1, 0]);
         assert_eq!(
             rows.map(|r| r.size),
@@ -287,6 +287,7 @@ pub(super) fn run(hosted: bool) {
     ] {
         compare_start(&root, target, small, trial);
     }
+    after_writes(&mut files, &root, target, small);
     // A real refresh must account for changes made after the last snapshot.
     let extra = f.write(f.branch(1).join("changed.bin"), 16384);
     let mut outline = Builder::lab();
@@ -339,6 +340,101 @@ pub(super) fn run(hosted: bool) {
     drop(f);
     assert!(!temp.try_exists().unwrap());
     println!("LAB_FLAT cleanup=ok");
+}
+
+// Exercise all six orderings so each pause occupies every position twice.
+// The root handle, counters and buffers are prepared before the burst.
+// No allocation probe, console output or fixture stabilization sleep between
+// the last writer close and the start of the immediate measurement.
+fn after_writes(files: &mut Files, root: &Owned, target: Option<Volume>, small: u128) {
+    const BURST: u32 = 128;
+    const ORDERS: [[u64; 3]; 6] = [
+        [0, 150, 2000],
+        [150, 2000, 0],
+        [2000, 0, 150],
+        [2000, 150, 0],
+        [150, 0, 2000],
+        [0, 2000, 150],
+    ];
+    for (group, order) in ORDERS.iter().enumerate() {
+        for (turn, &pause_ms) in order.iter().enumerate() {
+            assert_eq!(files.created, COUNT);
+            let stop = AtomicBool::new(false);
+            let mut outline = Builder::lab();
+            let mut ready = None;
+            let mut retries = 0;
+            TRACE.set(Some(Vec::with_capacity(42)));
+            DETAILS.set(Some(Vec::with_capacity(64)));
+            MEASURE.set(true);
+            let writing = Instant::now();
+            for n in COUNT..COUNT + BURST {
+                let mut file = fs::File::create_new(files.path(n)).unwrap();
+                files.created += 1;
+                file.write_all(&[23; 4096]).unwrap();
+            }
+            let closed = Instant::now();
+            if pause_ms != 0 {
+                std::thread::sleep(Duration::from_millis(pause_ms));
+            }
+            let meter = profile::Run::begin();
+            let start = meter.start;
+            let result = cold_with(
+                root,
+                target,
+                &stop,
+                Schedule::default(),
+                Some(&mut outline),
+                &mut |_| panic!("unexpected batch before small folder"),
+                |event| match event {
+                    Some((1, row)) => {
+                        let now = Instant::now();
+                        assert_eq!((row.size, row.visited), (Size::Complete(small), 1));
+                        assert!(ready.replace(now).is_none());
+                        stop.store(true, Ordering::Release);
+                    }
+                    Some((2, row)) => assert_eq!(row.size, Size::Complete(0)),
+                    Some(_) => panic!("wide folder finished first"),
+                    None => {
+                        assert!(ready.is_none());
+                        retries += 1;
+                    }
+                },
+            );
+            assert_eq!(result.err(), Some("scan cancelled"));
+            let report = meter.end(0, retries);
+            let ready = ready.unwrap();
+            let trace = TRACE.take().unwrap();
+            let details = DETAILS.take().unwrap();
+            let phase = |name| trace.iter().find(|e| e.0 == name).unwrap().1;
+            let duration = |name| details.iter().find(|e| e.0 == name).unwrap().1.as_nanos();
+            let setup = phase("roots") - start;
+            let (page_bytes, page, first_node) = PAGE_TIME.take().unwrap();
+            assert!((1..=3).contains(&first_node));
+            assert_eq!(page_bytes, 4096);
+            assert_eq!(ITEM_OPENS.get(), 0);
+            assert!(setup <= ready - start);
+            println!(
+                "LAB_BURST group={} turn={} pause_ms={pause_ms} created={BURST} write_us={} gap_ns={} open_ns={} close_ns={} setup_ns={} first_node={first_node} page_ns={} throttle_ns={} small_ns={} total_ns={} retries={retries} wide_opens=0",
+                group + 1,
+                turn + 1,
+                (closed - writing).as_micros(),
+                (start - closed).as_nanos(),
+                duration("open_metadata"),
+                duration("close_before_watch"),
+                setup.as_nanos(),
+                page.as_nanos(),
+                report.throttle().as_nanos(),
+                (ready - start).as_nanos(),
+                (ready - closed).as_nanos(),
+            );
+            // Delete only the suffix successfully created by this trial. The
+            // existing Files guard owns it until removal has succeeded.
+            while files.created > COUNT {
+                fs::remove_file(files.path(files.created - 1)).unwrap();
+                files.created -= 1;
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -404,7 +500,7 @@ fn compare_start(root: &Owned, target: Option<Volume>, small: u128, trial: Trial
                 Some(&mut outline),
                 &mut |_| {},
             );
-            let (bytes, read) = PAGE_TIME.take().unwrap();
+            let (bytes, read, _) = PAGE_TIME.take().unwrap();
             assert_eq!(bytes, if FULL_PAGE.take() { 16384 } else { 4096 });
             assert_eq!(result, Err("scan cancelled"));
             let reordered = mode == 1 && matches!(trial, Trial::Latency | Trial::Refresh(_));
