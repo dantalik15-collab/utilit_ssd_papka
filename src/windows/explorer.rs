@@ -414,7 +414,12 @@ impl Reader {
         Ok((reader, target.pid, target.born))
     }
 
-    fn snapshot(&mut self, shell: &binding::Shell, pid: u32) -> Check<Layout> {
+    fn snapshot(
+        &mut self,
+        shell: &binding::Shell,
+        pid: u32,
+        active: &impl Fn() -> Check<()>,
+    ) -> Check<Layout> {
         // SAFETY: scoped to the visible Shell view; no desktop search, live
         // element references, input actions or calls to file handlers.
         unsafe {
@@ -422,6 +427,7 @@ impl Reader {
                 .api
                 .ElementFromHandle(HWND(shell.view as *mut _))
                 .map_err(|_| "UIA view")?;
+            active()?;
             let (header_items, row_items) = self.query.collect(&root, shell.columns)?;
             let mut headers = Vec::with_capacity(header_items.len());
             for item in header_items {
@@ -464,12 +470,20 @@ impl Reader {
         }
     }
 
-    pub fn capture(&mut self, overlay: bool) -> Check<folder_meter::overlay::Frame> {
+    pub fn capture(
+        &mut self,
+        overlay: bool,
+        active: impl Fn() -> Check<()>,
+    ) -> Check<folder_meter::overlay::Frame> {
+        // The window can go away while a provider is answering. Never
+        // start another capture stage after observing cancellation.
+        active()?;
         let started = Instant::now();
         let (initial, _process) = match self.initial.take() {
             Some(original) => original,
             None => foreground(self.level)?,
         };
+        active()?;
         let target = match self.device {
             Some(original) => {
                 volume::verify(original)?;
@@ -479,20 +493,23 @@ impl Reader {
         };
         let level = self.level;
         let check = || -> Check<()> {
+            active()?;
             if started.elapsed() >= binding::MAX_AGE || foreground(level)?.0 != initial {
                 return Err("foreground changed or geometry expired");
             }
-            volume::verify(target)
+            active()?;
+            volume::verify(target)?;
+            active()
         };
         check()?;
         let first = self
             .shell
             .sample(initial.window.0 as isize, initial.pid, overlay, started)?;
         check()?;
-        let a = self.snapshot(&first, initial.pid)?;
+        let a = self.snapshot(&first, initial.pid, &active)?;
         binding::bind(&first, &a)?;
         check()?;
-        let b = self.snapshot(&first, initial.pid)?;
+        let b = self.snapshot(&first, initial.pid, &active)?;
         check()?;
         let last = self
             .shell
@@ -541,13 +558,13 @@ pub fn measure(level: LabLevel) -> Check<Measurement> {
     // or a new process even when both individual captures look consistent.
     let clock = Instant::now();
     let mut reader = Reader::new(level)?;
-    let first = reader.capture(false)?;
+    let first = reader.capture(false, || Ok(()))?;
     let process = pin_process(first.pid, first.born)?;
     let second_start = clock.elapsed();
     if second_start >= binding::MAX_AGE {
         return Err("initial capture expired");
     }
-    let next = reader.capture(false)?;
+    let next = reader.capture(false, || Ok(()))?;
     // SAFETY: the process object remains owned across both observations.
     if unsafe { WaitForSingleObject(process.0, 0) } != WAIT_TIMEOUT {
         return Err("Explorer process ended");
@@ -660,6 +677,19 @@ mod tests {
             let v = unsafe { InitVariantFromInt32Array(&input) }.unwrap();
             assert_eq!(decode_id(&v), RuntimeId::new(&input));
         }
+    }
+    #[test]
+    fn native_revoked_capture_skips_foreground_and_uia() {
+        std::thread::spawn(|| {
+            let mut reader = super::Reader::new(LabLevel::ROOT).unwrap();
+            assert_eq!(
+                reader.capture(true, || Err("cancelled before capture")),
+                Err("cancelled before capture")
+            );
+            assert_eq!(reader.query.searches, 0);
+        })
+        .join()
+        .unwrap();
     }
     #[test]
     fn native_ui_automation_queries_initialize_and_release() {

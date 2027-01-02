@@ -45,7 +45,7 @@ unsafe extern "system" fn procedure(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> 
         WM_CLOSE | WM_DESTROY | WM_DISPLAYCHANGE | WM_SETTINGCHANGE | WM_THEMECHANGED
         | WM_SYSCOLORCHANGE | WM_QUERYENDSESSION | WM_ENDSESSION | WM_POWERBROADCAST
         | WM_CANCELMODE => {
-            STALE.store(true, Ordering::Relaxed);
+            STALE.store(true, Ordering::Release);
             if msg == WM_CLOSE {
                 return LRESULT(0);
             }
@@ -75,6 +75,26 @@ struct Layer<'a> {
     closed: &'a mut Option<Closed>,
 }
 impl<'a> Layer<'a> {
+    // Queue exactly one full confirmation before drawing. The original
+    // geometry deadline applies throughout both operations. Do not fetch
+    // a reply, renew the deadline or show anything in this method.
+    fn prepare(
+        &self,
+        frame: &Frame,
+        light: bool,
+        request: &mpsc::SyncSender<Instant>,
+    ) -> Check<(Bounds, Instant, Instant)> {
+        pump(self.confirmed_start)?;
+        let start = Instant::now();
+        request
+            .try_send(self.confirmed_start)
+            .map_err(|_| "first confirmation")?;
+        let strip = layer::prepare(self.hwnd, frame, light)?;
+        let end = Instant::now();
+        pump(self.confirmed_start)?;
+        Ok((strip, start, end))
+    }
+
     fn step(&self, mode: Trial, confirmed: usize, pending: bool, shown: bool) -> Check<Step> {
         match mode {
             Trial::CheckView => {
@@ -175,7 +195,7 @@ unsafe extern "system" fn changed(
     _: u32,
     _: u32,
 ) {
-    STALE.store(true, Ordering::Relaxed);
+    STALE.store(true, Ordering::Release);
 }
 struct Events(HWINEVENTHOOK);
 impl Events {
@@ -403,8 +423,34 @@ fn host_report() -> Check<String> {
     ))
 }
 
+fn capture_active(confirmed: Instant) -> Check<()> {
+    if STALE.load(Ordering::Acquire) {
+        return Err("view invalidated");
+    }
+    if confirmed.elapsed() >= CLOSE_AFTER {
+        return Err("geometry expired");
+    }
+    Ok(())
+}
+
+struct Capture {
+    frame: Check<Frame>,
+    start: Instant,
+    end: Instant,
+}
+impl Capture {
+    fn overlap(&self, start: Instant, end: Instant) -> Duration {
+        self.end
+            .min(end)
+            .saturating_duration_since(self.start.max(start))
+    }
+}
+
 #[derive(Default)]
 struct Timing {
+    preparation: Duration,
+    overlap: Duration,
+    first_confirmed: Option<Duration>,
     initial: Option<(Duration, u32)>,
     first_show: Option<Duration>,
     confirmed: usize,
@@ -431,6 +477,14 @@ pub fn run(mode: Trial, level: LabLevel) -> Check<()> {
     let mut timing = Timing::default();
     let result = trial(mode, level, &mut timing);
     // Do not block on console output until after the layer has been destroyed.
+    if let Some(first) = timing.first_confirmed {
+        println!(
+            "LAB_PREPARE prepare_us={} overlap_us={} first_confirmation_us={}",
+            timing.preparation.as_micros(),
+            timing.overlap.as_micros(),
+            first.as_micros()
+        );
+    }
     if mode == Trial::CheckView {
         let result = result.and_then(|()| timing.check_result());
         let (initial, dpi) = timing.initial.unwrap_or_default();
@@ -477,7 +531,7 @@ fn initial_frame(
     clock: Instant,
     process: &common::Owned,
     ready: &OwnedHandle,
-    result: &mpsc::Receiver<Check<Frame>>,
+    result: &mpsc::Receiver<Capture>,
 ) -> Check<Frame> {
     loop {
         pump(clock)?;
@@ -485,7 +539,7 @@ fn initial_frame(
             Ok(reply) => {
                 pump(clock)?;
                 process_alive(process)?;
-                return reply;
+                return reply.frame;
             }
             Err(mpsc::TryRecvError::Disconnected) => return Err("capture worker stopped"),
             Err(mpsc::TryRecvError::Empty) => {}
@@ -516,7 +570,7 @@ fn trial(mode: Trial, level: LabLevel, timing: &mut Timing) -> Check<()> {
     normal_contrast()?;
     let clock = Instant::now();
     let (identified, target) = mpsc::sync_channel(1);
-    let (request, work) = mpsc::sync_channel::<()>(1);
+    let (request, work) = mpsc::sync_channel::<Instant>(1);
     let (answer, result) = mpsc::sync_channel(1);
     let ready = reply_event()?;
     let wake = Arc::clone(&ready);
@@ -533,9 +587,15 @@ fn trial(mode: Trial, level: LabLevel, timing: &mut Timing) -> Check<()> {
                 return;
             }
             // No Shell/UIA reads until the window thread has installed both hooks.
-            while work.recv().is_ok() {
-                let reply = reader.capture(true);
-                let failed = reply.is_err();
+            while let Ok(confirmed) = work.recv() {
+                let start = Instant::now();
+                let frame = reader.capture(true, || capture_active(confirmed));
+                let failed = frame.is_err();
+                let reply = Capture {
+                    frame,
+                    start,
+                    end: Instant::now(),
+                };
                 if answer.send(reply).is_err() {
                     break;
                 }
@@ -559,37 +619,45 @@ fn trial(mode: Trial, level: LabLevel, timing: &mut Timing) -> Check<()> {
     let _system = Events::watch(pid, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND)?;
     let _objects = Events::watch(pid, EVENT_OBJECT_CREATE, EVENT_OBJECT_CONTENTSCROLLED)?;
     pump(clock)?;
-    request.try_send(()).map_err(|_| "initial request")?;
+    request.try_send(clock).map_err(|_| "initial request")?;
     let frame = initial_frame(clock, &process, &ready, &result)?;
     if (frame.pid, frame.born) != (pid, born) {
         return Err("initial process changed");
     }
     timing.initial = Some((clock.elapsed(), frame.dpi));
     let mut window = Layer::new(Layer::register()?, clock, &mut timing.closed)?;
-    let strip = layer::prepare(
-        window.hwnd,
+    process_alive(&process)?;
+    let (strip, preparing, prepared) = window.prepare(
         &frame,
         matches!(mode, Trial::Show { light: true }),
+        &request,
     )?;
+    timing.preparation = prepared - preparing;
     let mut interval = Duration::ZERO;
     let mut last = Duration::ZERO;
-    let mut pending = None;
+    let mut pending = Some(preparing - clock);
     loop {
         pump(window.confirmed_start)?;
         let now = clock.elapsed();
         if next_wait(now, last, None)? == 0 {
             break;
         }
-        if pending.is_none() && (timing.confirmed == 0 || now - last >= interval) {
-            request.try_send(()).map_err(|_| "request")?;
+        if pending.is_none() && now - last >= interval {
+            request
+                .try_send(window.confirmed_start)
+                .map_err(|_| "request")?;
             pending = Some(now);
         }
         match result.try_recv() {
             Ok(reply) => {
                 let start = pending.take().ok_or("unexpected reply")?;
                 let delivered = clock.elapsed();
-                if !renew_layer(&frame, &reply?, last, start, delivered)? {
+                if !renew_layer(&frame, &reply.frame?, last, start, delivered)? {
                     break;
+                }
+                if timing.confirmed == 0 {
+                    timing.overlap = reply.overlap(preparing, prepared);
+                    timing.first_confirmed = Some(delivered);
                 }
                 let elapsed = delivered - start;
                 timing.confirmed += 1;
@@ -651,6 +719,27 @@ fn trial(mode: Trial, level: LabLevel, timing: &mut Timing) -> Check<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn preparation_counts_only_shared_time() {
+        let base = Instant::now();
+        let at = |ms| base + Duration::from_millis(ms);
+        for (start, end, ms) in [
+            (0, 10, 0),
+            (0, 15, 5),
+            (12, 18, 6),
+            (15, 30, 5),
+            (0, 30, 10),
+            (20, 21, 0),
+        ] {
+            let reply = Capture {
+                frame: Err("unused"),
+                start: at(start),
+                end: at(end),
+            };
+            assert_eq!(reply.overlap(at(10), at(20)), Duration::from_millis(ms));
+        }
+    }
+
     #[test]
     fn host_report_separates_product_from_build() {
         let report = host_report().unwrap();
@@ -750,7 +839,33 @@ mod tests {
                     ..area
                 }),
             };
-            assert_eq!(layer::prepare(h, &f, false).unwrap(), area);
+            let (request, work) = mpsc::sync_channel(1);
+            let (strip, start, end) = layer.prepare(&f, false, &request).unwrap();
+            assert_eq!(strip, area);
+            assert!(start <= end);
+            assert_eq!(work.try_recv().unwrap(), layer.confirmed_start);
+            assert!(work.try_recv().is_err());
+            assert_eq!(
+                layer.step(Trial::Show { light: false }, 0, true, false),
+                Ok(Step::Wait)
+            );
+            // Force a failure in the rasterizer. The request must already
+            // be queued, but no reply can enable a show on this path.
+            let invalid = Frame { dpi: 0, ..f };
+            assert_eq!(layer.prepare(&invalid, false, &request), Err("DPI"));
+            assert_eq!(work.try_recv().unwrap(), layer.confirmed_start);
+            assert!(work.try_recv().is_err());
+            assert!(!IsWindowVisible(h).as_bool());
+            // No fallback to a serial, unchecked draw if the worker has gone.
+            drop(work);
+            assert_eq!(
+                layer.prepare(&f, false, &request),
+                Err("first confirmation")
+            );
+            assert_eq!(
+                capture_active(Instant::now() - CLOSE_AFTER),
+                Err("geometry expired")
+            );
             assert_eq!(bounds(h).unwrap(), area);
             assert!(!IsWindowVisible(h).as_bool());
             for n in 0..=TARGET {
@@ -779,7 +894,12 @@ mod tests {
             let alive = common::Owned(CreateEventW(None, true, false, None).unwrap());
             let wake = reply_event().unwrap();
             let read = |start| initial_frame(start, &alive, &wake, &receive);
-            send.try_send(Ok(f)).unwrap();
+            let captured = || Capture {
+                frame: Ok(f),
+                start: Instant::now(),
+                end: Instant::now(),
+            };
+            send.try_send(captured()).unwrap();
             PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0)).unwrap();
             assert_eq!(read(Instant::now()), Err("view invalidated"));
             assert!(STALE.swap(false, Ordering::AcqRel));
@@ -787,12 +907,22 @@ mod tests {
             SetEvent(alive.0).unwrap();
             assert_eq!(read(Instant::now()), Err("Explorer process ended"));
             ResetEvent(alive.0).unwrap();
-            send.try_send(Ok(f)).unwrap();
+            send.try_send(captured()).unwrap();
             assert_eq!(read(Instant::now()), Ok(f));
             drop(send);
             assert_eq!(read(Instant::now()), Err("capture worker stopped"));
             println!(
                 "LAB_INITIAL queued_close=blocked expired=blocked exit=blocked fresh=ok disconnected=blocked"
+            );
+            // A close already in the queue must prevent even the request.
+            let (request, work) = mpsc::sync_channel(1);
+            PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0)).unwrap();
+            assert_eq!(layer.prepare(&f, false, &request), Err("view invalidated"));
+            assert!(work.try_recv().is_err());
+            assert_eq!(capture_active(Instant::now()), Err("view invalidated"));
+            assert!(STALE.swap(false, Ordering::AcqRel));
+            println!(
+                "LAB_PREPARE_TEST requests_per_draw=1 invalid_dpi=blocked visible=false closed=blocked retired=blocked expired=blocked"
             );
             // Reuse the hidden test window for independent invalidations.
             // In production a trial ends permanently on the first signal.
