@@ -364,6 +364,39 @@ pub(super) fn run(hosted: bool) {
         small + extra,
         first.unwrap()
     );
+    // Place long names ahead of the existing short names in NTFS order.
+    // Compare the same two branches, then drain the suspended page to EOF.
+    for i in 0..64 {
+        expected += f.write(
+            f.branch(0).join(format!("item-!{i:02}{}", "я".repeat(60))),
+            4096,
+        );
+    }
+    compare_start(&root, target, small + extra, Trial::Long);
+    let mut outline = Builder::lab();
+    ITEM_OPENS.set(0);
+    let (session, rows) = cold(&root, target, Some(&mut outline), |event| {
+        if event.is_none() {
+            ITEM_OPENS.set(0);
+        }
+    })
+    .unwrap();
+    assert_eq!(rows.map(|r| r.visited), [COUNT + 64, 2, 0]);
+    assert_eq!(
+        rows.map(|r| r.size),
+        [expected, small + extra, 0].map(Size::Complete)
+    );
+    assert_eq!(ITEM_OPENS.get(), COUNT + 64);
+    assert_eq!(
+        outline.finish(rows).unwrap().folders()[0].files(),
+        COUNT + 66
+    );
+    session.finish(()).unwrap();
+    println!(
+        "LAB_LONG_FULL files={} wide_bytes={expected} small_bytes={}",
+        COUNT + 66,
+        small + extra
+    );
     // SAFETY: restore the test thread before cleanup.
     unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END).unwrap() };
     let temp = files.dir.parent().unwrap().parent().unwrap().to_owned();
@@ -511,6 +544,7 @@ enum Trial {
     Metadata,
     Page,
     Cold,
+    Long,
     Latency,
     Refresh(Schedule),
 }
@@ -549,6 +583,9 @@ fn compare_start(root: &Owned, target: Option<Volume>, small: u128, trial: Trial
             // just the timing evidence, never sleeps or directory counts.
             session.first_turns = Schedule::ThreeWay;
             let plan = match (trial, mode) {
+                // Identical stable order. Explicit refresh retains the
+                // preceding count-only rule for a short first page.
+                (Trial::Long, 0) => FIXED_ORDER,
                 (Trial::Refresh(hint), 1) => hint,
                 (Trial::Latency, 1) => {
                     let mut costs = [(Duration::ZERO, Duration::ZERO); 3];
@@ -576,7 +613,7 @@ fn compare_start(root: &Owned, target: Option<Volume>, small: u128, trial: Trial
             assert_eq!(LISTING_OPENS.get(), if reordered { 1 } else { 2 });
             assert!(session.confirmed.iter().all(Option::is_none));
             assert_eq!(PINNED_OPENS.get()[1], 2);
-            let legacy = siblings::LEGACY.take();
+            let legacy = siblings::LEGACY.take() || matches!((trial, mode), (Trial::Long, 0));
             assert_eq!(ITEM_OPENS.get(), if legacy { 32 } else { 0 });
             if pair != 0 {
                 setup[mode][pair - 1] = initialized;
@@ -599,6 +636,20 @@ fn compare_start(root: &Owned, target: Option<Volume>, small: u128, trial: Trial
         Trial::Cold => {
             assert_eq!(old, new);
             ("LAB_COLD", "defer")
+        }
+        Trial::Long => {
+            assert_eq!(old, new);
+            for pair in 0..PAIRS {
+                println!(
+                    "LAB_LONG pair={} old_ns={} new_ns={} old_page_ns={} new_page_ns={} old_opens=32 new_opens=0",
+                    pair + 1,
+                    times[0][pair].as_nanos(),
+                    times[1][pair].as_nanos(),
+                    pages[0][pair].as_nanos(),
+                    pages[1][pair].as_nanos()
+                );
+            }
+            ("LAB_LONG", "space")
         }
         Trial::Latency => {
             assert_eq!(old, new);

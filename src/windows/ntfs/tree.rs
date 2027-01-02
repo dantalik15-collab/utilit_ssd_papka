@@ -76,7 +76,11 @@ impl Frame {
         let compact = root && self.first;
         #[cfg(test)]
         let compact = compact && !flat::FULL_PAGE.get();
-        let offset = if compact { self.page.0.len() - 4096 } else { 0 };
+        let offset = if compact {
+            self.page.0.len() - records::FIRST_PAGE_BYTES
+        } else {
+            0
+        };
         let buffer = &mut self.page.0[offset..];
         buffer.fill(0);
         #[cfg(test)]
@@ -299,7 +303,7 @@ impl Branch {
         s: &Session<'_>,
         outline: Option<&mut Builder>,
         directories_only: bool,
-        may_defer: bool,
+        initial: Option<Schedule>,
     ) -> Check<Step> {
         let mut name_buf = [0u16; 255];
         loop {
@@ -317,7 +321,9 @@ impl Branch {
                 s.check()?;
             }
             if refill {
-                let peek = may_defer && frame.first && self.stack.len() == 1;
+                let peek = matches!(initial, Some(Schedule::ThreeWay | Schedule::Refresh(_)))
+                    && frame.first
+                    && self.stack.len() == 1;
                 #[cfg(test)]
                 let peek = peek && !siblings::LEGACY.get();
                 // Keep lookup() off the active cursor. Rewinding an ancestor's
@@ -337,8 +343,11 @@ impl Branch {
                     continue;
                 }
                 if peek
-                    && records::fills_turn(&frame.page.0[frame.offset..])
-                        .map_err(|_| "invalid directory record")?
+                    && records::defer_first_page(
+                        &frame.page.0[frame.offset..],
+                        matches!(initial, Some(Schedule::ThreeWay)),
+                    )
+                    .map_err(|_| "invalid directory record")?
                 {
                     return Ok(Step::Defer);
                 }
@@ -646,7 +655,7 @@ impl<'a> Session<'a> {
                     break 'roots;
                 }
                 remaining -= 1;
-                match branch.advance(&self, None, true, false)? {
+                match branch.advance(&self, None, true, None)? {
                     Step::End => break,
                     Step::Enter | Step::Skip => {}
                     Step::ChildDenied | Step::Limit => break 'roots,
@@ -690,7 +699,8 @@ impl<'a> Session<'a> {
         }
         // An explicit F5 plan comes from an actual complete snapshot and
         // takes precedence over indirect timing evidence.
-        let schedule = match schedule {
+        let initial = schedule;
+        let schedule = match initial {
             Schedule::ThreeWay => self.first_turns,
             explicit => explicit,
         };
@@ -745,7 +755,7 @@ impl<'a> Session<'a> {
                     self,
                     outline.as_deref_mut(),
                     false,
-                    unopened > 0 && matches!(schedule, Schedule::ThreeWay | Schedule::Refresh(_)),
+                    (unopened > 0).then_some(initial),
                 )?;
                 entered |= matches!(step, Step::Enter);
                 #[cfg(test)]
@@ -2628,10 +2638,13 @@ mod tests {
 
     #[test]
     fn native_changed_drive_blocks_buffered_children_after_a_pause() {
-        // A short name lets at least 32 entries fit on the first page. Long
-        // names force the regular 32 opens. Also invalidate immediately
-        // before resuming the suspended cursor after both empty siblings.
-        for (label, padding, opened) in [("pause", 0, 0), ("pause-long", 60, 32)] {
+        // Explicit refresh keeps the count rule. A cold start can also
+        // suspend a full page of long names before opening the first file.
+        for (label, padding, opened, plan) in [
+            ("pause", 0, 0, FIXED_ORDER),
+            ("pause-long", 60, 32, FIXED_ORDER),
+            ("pause-cold", 60, 0, Schedule::ThreeWay),
+        ] {
             let mut f = Fixture::create(label);
             for i in 0..48 {
                 f.write(
@@ -2650,7 +2663,7 @@ mod tests {
                     &root,
                     Some(original),
                     &UNINTERRUPTED,
-                    FIXED_ORDER,
+                    plan,
                     None,
                     &mut |_| {},
                     |event| {

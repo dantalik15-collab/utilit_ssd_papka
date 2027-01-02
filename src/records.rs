@@ -1,5 +1,7 @@
 //! Safe decoder for FileIdExtdDirectoryInfo on Windows x64.
 //! The Windows adapter verifies offsets against windows-rs at compile time.
+pub const FIRST_PAGE_BYTES: usize = 4096;
+const MAX_NAME_BYTES: usize = 255 * 2;
 pub const NAME: usize = 88;
 pub const CHANGE: usize = 32;
 pub const EOF: usize = 40;
@@ -54,7 +56,7 @@ pub fn next<'a>(
     let large = |i: usize| i64::from_le_bytes(header[i..i + 8].try_into().unwrap());
     let next = word(0) as usize;
     let len = word(ATTR + 4) as usize;
-    if len == 0 || len > 510 || !len.is_multiple_of(2) {
+    if len == 0 || len > MAX_NAME_BYTES || !len.is_multiple_of(2) {
         return Err(InvalidRecord);
     }
     let bytes = page.get(NAME..NAME + len).ok_or(InvalidRecord)?;
@@ -89,16 +91,29 @@ pub fn component(name: &[u16]) -> bool {
 
 /// A scheduling hint only. Walk a copy of the slice with the ordinary
 /// decoder. Dot entries do not spend a turn. Never advance the real cursor.
-pub fn fills_turn(mut page: &[u8]) -> Result<bool, InvalidRecord> {
+pub fn fills_turn(page: &[u8]) -> Result<bool, InvalidRecord> {
+    defer_first_page(page, false)
+}
+
+/// A long name can fill the page well before the record quota. On a
+/// cold start only, yield if another maximum-length record might not fit.
+/// The last offset says nothing about whether more records actually exist.
+pub fn defer_first_page(mut page: &[u8], cold: bool) -> Result<bool, InvalidRecord> {
+    let capacity = page.len();
     let mut buffer = [0; 255];
     let mut count = 0;
     while !page.is_empty() {
+        let offset = capacity - page.len();
         let (_, name) = next(&mut page, &mut buffer)?;
         if !matches!(name, [46] | [46, 46]) {
             count += 1;
             if count == crate::scan::FIRST_TURN {
                 return Ok(true);
             }
+        }
+        if cold && page.is_empty() && count > 0 && capacity == FIRST_PAGE_BYTES {
+            let end = (offset + NAME + size_of_val(name)).next_multiple_of(8);
+            return Ok(capacity.saturating_sub(end) < NAME + MAX_NAME_BYTES);
         }
     }
     Ok(false)
@@ -156,6 +171,29 @@ mod tests {
         assert_eq!(fills_turn(entries.as_flattened()), Ok(false));
         entries[32][0] = 1;
         assert_eq!(fills_turn(entries.as_flattened()), Err(InvalidRecord));
+    }
+    #[test]
+    fn cold_hint_uses_aligned_tail_without_consuming_the_page() {
+        let mut page = [0; FIRST_PAGE_BYTES];
+        // Six records, first five each occupy 600 bytes with padding.
+        for chunk in page[..3000].as_chunks_mut::<600>().0 {
+            chunk[..4].copy_from_slice(&600u32.to_le_bytes());
+            chunk[60..64].copy_from_slice(&510u32.to_le_bytes());
+            chunk[NAME..NAME + 510].fill(65);
+        }
+        for (len, defer) in [(408u32, false), (410, true), (510, true)] {
+            page[3060..3064].copy_from_slice(&len.to_le_bytes());
+            page[3000 + NAME..].fill(65);
+            assert_eq!(defer_first_page(&page, true), Ok(defer));
+            assert_eq!(fills_turn(&page), Ok(false));
+            let mut rest = page.as_slice();
+            for _ in 0..6 {
+                next(&mut rest, &mut [0; 255]).unwrap();
+            }
+            assert!(rest.is_empty());
+        }
+        page[3000] = 1;
+        assert_eq!(defer_first_page(&page, true), Err(InvalidRecord));
     }
     #[test]
     fn invalid_offsets_and_lengths() {
