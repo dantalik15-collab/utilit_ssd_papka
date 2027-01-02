@@ -95,6 +95,7 @@ fn native_report_worker_wakes_window_and_refresh_clears_all_old_state() {
     };
     REPORT.with_borrow_mut(|r| *r = Some(Rc::new(Report::new(snapshot).unwrap())));
     PREVIEW.set(Preview {
+        slow_start: false,
         attempt: 3,
         visited: 8192,
         rows: [Size::Complete(100); 3],
@@ -115,7 +116,7 @@ fn native_report_worker_wakes_window_and_refresh_clears_all_old_state() {
         begin_refresh(LabLevel::ROOT).0,
         Schedule::ThreeWay
     ));
-    assert_eq!(PREVIEW.get(), Preview::default());
+    assert_eq!(test_preview(), Preview::default());
     let v = STATE.get();
     assert!(v.light && v.report && !v.largest_first);
     assert_eq!((v.folder, v.row), (None, 0));

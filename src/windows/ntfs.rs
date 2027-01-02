@@ -326,8 +326,13 @@ fn verify(
 }
 
 fn lab_root() -> Check<(Volume, Owned)> {
+    checked_lab_root(|| Ok(()))
+}
+fn checked_lab_root(checkpoint: impl Fn() -> Check<()>) -> Check<(Volume, Owned)> {
     let target = device()?;
+    checkpoint()?;
     let root = open(None, &format!("{target}\\"), true)?;
+    checkpoint()?;
     let mut fs = [0u16; 32];
     // SAFETY: live root handle and writable UTF-16 output.
     unsafe { GetVolumeInformationByHandleW(root.0, None, None, None, None, Some(&mut fs)) }
@@ -335,8 +340,11 @@ fn lab_root() -> Check<(Volume, Owned)> {
     if fs[..5] != [78, 84, 70, 83, 0] {
         return Err("NTFS required");
     }
+    checkpoint()?;
     let listing = for_listing(&root)?;
+    checkpoint()?;
     volume::verify(target)?;
+    checkpoint()?;
     Ok((target, listing))
 }
 pub fn sample() -> Check<u64> {

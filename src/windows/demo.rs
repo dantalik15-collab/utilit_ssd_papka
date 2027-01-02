@@ -285,6 +285,11 @@ thread_local! {
     static EXAMPLES:[Option<Prepared>;4]=[&ROOT,&SUB[0],&SUB[1],&SUB[2]].map(|rows|Prepared::new(rows.iter().map(|r|r.1)));
 }
 
+#[cfg(test)]
+pub(super) fn test_preview() -> Preview {
+    PREVIEW.get()
+}
+
 fn color(hex: u32) -> COLORREF {
     COLORREF(hex.swap_bytes() >> 8)
 }
@@ -609,7 +614,9 @@ impl Canvas {
             } else {
                 self.text(
                     details,
-                    if preview.attempt > 1 {
+                    if preview.slow_start {
+                        "Проверка папок занимает больше времени. Можно отменить."
+                    } else if preview.attempt > 1 {
                         "Дерево изменилось. Повторная проверка…"
                     } else {
                         "Проверка размеров. Пока видны предварительные данные."
@@ -890,7 +897,8 @@ impl Active {
     }
     fn wait(&self) -> Result<()> {
         let handle = HANDLE(self.event.as_raw_handle());
-        let remaining = self.job.remaining().as_millis() as u32;
+        // Round up to avoid polling during the last fraction of a millisecond.
+        let remaining = self.job.next_wait().as_nanos().div_ceil(1_000_000) as u32;
         // SAFETY: self owns the event, and this thread services the UI.
         let state = unsafe {
             MsgWaitForMultipleObjectsEx(

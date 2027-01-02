@@ -19,6 +19,7 @@ pub type Change = Option<(usize, Reading)>;
 pub type Scan =
     fn(Schedule, &mut dyn FnMut(Change), &AtomicBool, &mut dyn FnMut(u32)) -> Check<Outcome>;
 
+const FIRST_UPDATE: Duration = Duration::from_millis(500);
 const INTERVAL: Duration = Duration::from_millis(250);
 const COUNT_EVENTS: usize = (TIMEOUT.as_millis() / INTERVAL.as_millis()) as usize;
 // Include every possible count without displacing a row, reset or final result.
@@ -38,6 +39,7 @@ impl Pace {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Preview {
+    pub slow_start: bool,
     pub visited: u32,
     pub rows: [Size; 3],
     pub attempt: usize,
@@ -45,6 +47,7 @@ pub struct Preview {
 impl Default for Preview {
     fn default() -> Self {
         Self {
+            slow_start: false,
             rows: [Size::Pending; 3],
             visited: 0,
             attempt: 1,
@@ -145,6 +148,15 @@ impl Job {
     pub fn remaining(&self) -> Duration {
         TIMEOUT.saturating_sub(self.started.elapsed())
     }
+    /// One wake-up for an unusually slow first update. Any progress,
+    /// including a reset, permanently disarms it for this request.
+    pub fn next_wait(&self) -> Duration {
+        if self.preview == Preview::default() {
+            FIRST_UPDATE.saturating_sub(self.started.elapsed())
+        } else {
+            self.remaining()
+        }
+    }
     /// Terminal results and errors close this job even if a caller retains it.
     pub fn poll(&mut self) -> Check<Update> {
         if self.cancelled.load(Ordering::Acquire) {
@@ -170,10 +182,12 @@ impl Job {
                     if count <= self.preview.visited || count > 3 * crate::scan::MAX_ENTRIES {
                         return Err("invalid progress count");
                     }
+                    self.preview.slow_start = false;
                     self.preview.visited = count;
                     changed = true;
                 }
                 Ok(Event::Change(change)) => {
+                    self.preview.slow_start = false;
                     self.preview.apply(change)?;
                     changed = true;
                 }
@@ -190,6 +204,11 @@ impl Job {
                     };
                 }
                 Err(TryRecvError::Empty) => {
+                    if self.preview == Preview::default() && self.started.elapsed() >= FIRST_UPDATE
+                    {
+                        self.preview.slow_start = true;
+                        changed = true;
+                    }
                     return Ok(if changed {
                         Update::Waiting(self.preview)
                     } else {
@@ -224,6 +243,46 @@ mod tests {
             },
         )
     }
+    #[test]
+    fn slow_start_signals_only_once_and_never_extends_the_deadline() {
+        let (send, mut job) = fixture();
+        let start = job.started;
+        job.started -= FIRST_UPDATE;
+        assert!(job.next_wait().is_zero());
+        let Ok(Update::Waiting(p)) = job.poll() else {
+            panic!()
+        };
+        assert!(p.slow_start);
+        assert_eq!(p.rows, [Size::Pending; 3]);
+        assert!(matches!(job.poll(), Ok(Update::Idle)));
+        assert!(job.next_wait() > FIRST_UPDATE);
+        assert_eq!(job.started, start - FIRST_UPDATE);
+        send.send(Event::Visited(1)).unwrap();
+        assert!(matches!(job.poll(), Ok(Update::Waiting(p)) if !p.slow_start && p.visited == 1));
+        job.started = start - TIMEOUT;
+        assert!(matches!(job.poll(), Err("report timeout")));
+    }
+
+    #[test]
+    fn queued_progress_or_retry_takes_priority_over_slow_start() {
+        for event in [
+            Event::Visited(1),
+            Event::Change(None),
+            Event::Change(Some((0, complete(0)))),
+        ] {
+            let (send, mut job) = fixture();
+            job.started -= FIRST_UPDATE;
+            send.send(event).unwrap();
+            assert!(matches!(job.poll(), Ok(Update::Waiting(p)) if !p.slow_start));
+            assert!(job.next_wait() > FIRST_UPDATE);
+            assert!(matches!(job.poll(), Ok(Update::Idle)));
+        }
+        let (send, mut job) = fixture();
+        job.started -= FIRST_UPDATE;
+        send.send(Event::Done(Err("cancelled"))).unwrap();
+        assert!(matches!(job.poll(), Ok(Update::Stopped("cancelled"))));
+    }
+
     #[test]
     fn frequent_counts_leave_space_for_every_row_and_the_final_result() {
         let mut pace = Pace::default();
@@ -327,6 +386,31 @@ mod tests {
         drop(prior);
         assert!(token.load(Ordering::Acquire));
         assert!(!next.cancelled.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn cancelled_worker_cannot_wake_ui_with_late_rows_or_snapshot() {
+        let (send, wake) = mpsc::channel();
+        let job = Job::start(
+            |_, emit, stop, _| {
+                let started = Instant::now();
+                while !stop.load(Ordering::Acquire) && started.elapsed() < Duration::from_secs(2) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                for slot in 0..3 {
+                    emit(Some((slot, complete(0))));
+                }
+                Builder::lab().finish_report([complete(0); 3])
+            },
+            Schedule::default(),
+            move || send.send(()).unwrap(),
+        )
+        .unwrap();
+        drop(job);
+        assert_eq!(
+            wake.recv_timeout(Duration::from_secs(4)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
     }
 
     #[test]

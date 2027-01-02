@@ -77,7 +77,7 @@ pub(super) fn probe(
     let mut held = [const { None }; NAMES.len()];
     for (slot, name) in NAMES.into_iter().enumerate() {
         verify_lab()?;
-        let (entry, child) = tree::discover(&parent, slot, vol, None)?;
+        let (entry, child) = tree::discover(&parent, slot, vol, None, || Ok(()))?;
         verify_lab()?;
         for (label, handle) in [(name, &child), (LAB, &meta)] {
             let result = check(label, handle)?;

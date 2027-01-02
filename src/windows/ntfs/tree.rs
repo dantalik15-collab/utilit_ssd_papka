@@ -35,6 +35,9 @@ fn check_budget(stop: &AtomicBool, started: Instant) -> Check<()> {
 #[cfg(test)]
 thread_local! { static PAGE_ALLOCS: std::cell::Cell<u32> = const {std::cell::Cell::new(0)}; }
 
+#[cfg(test)]
+thread_local! { static AFTER_OPEN: std::cell::Cell<Option<fn()>> = const { std::cell::Cell::new(None) }; }
+
 struct Frame {
     handle: Owned,
     entry: Entry,
@@ -163,6 +166,7 @@ pub(super) fn discover(
     slot: usize,
     vol: u64,
     expected: Option<[u8; 16]>,
+    checkpoint: impl Fn() -> Check<()>,
 ) -> Check<(Entry, Owned)> {
     #[cfg(test)]
     let mut detail = flat::detail(slot);
@@ -175,6 +179,7 @@ pub(super) fn discover(
     }
     let mut buf = [0; 256];
     let wide = wide_name(name, &mut buf)?;
+    checkpoint()?;
     let meta = native_open(Request::Metadata {
         parent: Some(parent),
         name: wide,
@@ -182,6 +187,13 @@ pub(super) fn discover(
     })?;
     #[cfg(test)]
     detail("open_metadata");
+    #[cfg(test)]
+    if let Some(pause) = AFTER_OPEN.take() {
+        pause();
+    }
+    // A synchronous open may return long after Esc or the deadline.
+    // Drop its handle without starting a fresh metadata query in that case.
+    checkpoint()?;
     let stamp = verified_stamp(parent, &meta, name, vol, entry)?;
     #[cfg(test)]
     detail("verify");
@@ -199,7 +211,7 @@ fn confirm_roots(
     let confirm = |i: usize| {
         checkpoint()?;
         let expected = anchors[i];
-        let (actual, meta) = discover(parent, i, vol, Some(expected.id))?;
+        let (actual, meta) = discover(parent, i, vol, Some(expected.id), &checkpoint)?;
         if actual.id != expected.id
             || actual.attrs != expected.attrs
             || actual.change != expected.change
@@ -446,6 +458,7 @@ struct Session<'a> {
     entered_directory: bool,
 }
 impl<'a> Session<'a> {
+    #[cfg(test)]
     fn start(root: &'a Owned, target: Option<Volume>, stop: &'a AtomicBool) -> Check<Self> {
         Self::start_matching(root, target, stop, Instant::now(), None)
     }
@@ -473,18 +486,22 @@ impl<'a> Session<'a> {
         }
         #[cfg(test)]
         flat::mark("volume");
+        checkpoint()?;
         let id = identify(root, true)?;
         let volume = id.VolumeSerialNumber;
         if pinned.is_some_and(|p| p.volume != volume || p.root != id.FileId.Identifier) {
             return Err("drive changed");
         }
+        checkpoint()?;
         let lab = lookup(root, LAB, true)?;
         if pinned.is_some_and(|p| p.lab != lab.id) {
             return Err("lab replaced");
         }
         checkpoint()?;
         let meta = open(Some(root), LAB, true)?;
+        checkpoint()?;
         let lab = verified_stamp(root, &meta, LAB, volume, lab)?;
+        checkpoint()?;
         let folder = for_listing(&meta)?;
         #[cfg(test)]
         flat::mark("lab");
@@ -492,8 +509,13 @@ impl<'a> Session<'a> {
         let mut anchor = |slot| {
             checkpoint()?;
             let start = Instant::now();
-            let (entry, handle) =
-                discover(&folder, slot, volume, pinned.map(|p| p.branches[slot]))?;
+            let (entry, handle) = discover(
+                &folder,
+                slot,
+                volume,
+                pinned.map(|p| p.branches[slot]),
+                checkpoint,
+            )?;
             #[cfg(test)]
             let mut detail = flat::detail(slot);
             let closing = Instant::now();
@@ -771,18 +793,35 @@ fn cold<'a>(
     )
 }
 
-// Retry only a reported change during a cold calculation. Do not retry
-// loss of observation, identity mismatch, access errors or cache validation.
+#[cfg(test)]
 fn cold_with<'a>(
     root: &'a Owned,
     target: Option<Volume>,
     stop: &'a AtomicBool,
     schedule: Schedule,
+    outline: Option<&mut Builder>,
+    progress: &mut dyn FnMut(u32),
+    emit: impl FnMut(Option<(usize, Reading)>),
+) -> Check<(Session<'a>, [Reading; 3])> {
+    scan_session(
+        Session::start(root, target, stop)?,
+        schedule,
+        outline,
+        progress,
+        emit,
+    )
+}
+
+// Retry only a reported change during a cold calculation. Do not retry
+// loss of observation, identity mismatch, access errors or cache validation.
+fn scan_session<'a>(
+    mut session: Session<'a>,
+    schedule: Schedule,
     mut outline: Option<&mut Builder>,
     progress: &mut dyn FnMut(u32),
     mut emit: impl FnMut(Option<(usize, Reading)>),
 ) -> Check<(Session<'a>, [Reading; 3])> {
-    let mut session = Session::start(root, target, stop)?;
+    let (root, target, stop) = (session.root, session.target, session.stop);
     let start = session.started;
     let original = session.identity();
     // Freshly opened nested directories may produce consecutive NTFS
@@ -852,38 +891,32 @@ fn scan_lab(
         .map_err(|_| "background priority")?;
     let started = Instant::now();
     check_cancelled(stop)?;
-    let (target, root) = lab_root()?;
+    let (target, root) = checked_lab_root(|| check_budget(stop, started))?;
     let console = outline.is_none();
-    let (session, rows) = cold_with(
-        &root,
-        Some(target),
-        stop,
-        schedule,
-        outline.as_mut(),
-        progress,
-        |event| {
-            emit(event);
-            if !console {
-                return;
-            }
-            let Some((i, r)) = event else {
-                println!(
-                    "Дерево изменилось. Предварительные числа отозваны. Повторный расчёт не раньше чем через 150 мс."
-                );
-                return;
-            };
-            let text = match r.size {
-                Size::Complete(n) => format!("{} ({n} B)", format_bytes(n, Language::Ru)),
-                Size::Partial(n) => format!(
-                    "частично, учтено {n} Б, пропусков {}, нет доступа {}, жёстких ссылок {}",
-                    r.skipped, r.denied, r.hard_links
-                ),
-                Size::Denied => "нет доступа".into(),
-                _ => String::from("лимит"),
-            };
-            println!("+{:?}  {}  {text}", started.elapsed(), NAMES[i]);
-        },
-    )?;
+    // Drive verification and all retries consume the same deadline.
+    let session = Session::start_matching(&root, Some(target), stop, started, None)?;
+    let (session, rows) = scan_session(session, schedule, outline.as_mut(), progress, |event| {
+        emit(event);
+        if !console {
+            return;
+        }
+        let Some((i, r)) = event else {
+            println!(
+                "Дерево изменилось. Предварительные числа отозваны. Повторный расчёт не раньше чем через 150 мс."
+            );
+            return;
+        };
+        let text = match r.size {
+            Size::Complete(n) => format!("{} ({n} B)", format_bytes(n, Language::Ru)),
+            Size::Partial(n) => format!(
+                "частично, учтено {n} Б, пропусков {}, нет доступа {}, жёстких ссылок {}",
+                r.skipped, r.denied, r.hard_links
+            ),
+            Size::Denied => "нет доступа".into(),
+            _ => String::from("лимит"),
+        };
+        println!("+{:?}  {}  {text}", started.elapsed(), NAMES[i]);
+    })?;
     finish_scan(session, rows, outline)
 }
 
@@ -1799,7 +1832,7 @@ mod tests {
         let lab = open(Some(&root), LAB, true).unwrap();
         let parent = for_listing(&lab).unwrap();
         let vol = identify(&parent, true).unwrap().VolumeSerialNumber;
-        let batch = [0, 1, 2].map(|i| discover(&parent, i, vol, None).unwrap());
+        let batch = [0, 1, 2].map(|i| discover(&parent, i, vol, None, || Ok(())).unwrap());
         let anchors = batch.each_ref().map(|(entry, _)| *entry);
         drop(batch);
         let moved = f.root.join("moved");
@@ -1821,14 +1854,143 @@ mod tests {
     }
 
     #[test]
+    fn native_expired_drive_setup_cannot_start_discovery() {
+        let f = Fixture::create("expired-drive");
+        let root = f.handle();
+        PINNED_OPENS.set([0, 0]);
+        METADATA_READS.set(0);
+        let expired = Instant::now() - Duration::from_secs(12);
+        let result = Session::start_matching(&root, None, &UNINTERRUPTED, expired, None);
+        assert_eq!(result.err(), Some("lab deadline"));
+        assert_eq!(PINNED_OPENS.get(), [0, 0]);
+        assert_eq!(METADATA_READS.get(), 0);
+    }
+
+    #[test]
+    fn native_escape_during_first_directory_open() {
+        use crate::demo;
+        use folder_meter::{lab::LabLevel, progress::Change};
+        use std::sync::{OnceLock, mpsc};
+        use windows::{
+            Win32::{System::Threading::GetCurrentThreadId, UI::WindowsAndMessaging::*},
+            core::w,
+        };
+
+        const PING: u32 = WM_APP + 73;
+        static UI: OnceLock<u32> = OnceLock::new();
+        static DONE: OnceLock<mpsc::Sender<()>> = OnceLock::new();
+        static START: OnceLock<Instant> = OnceLock::new();
+        static CLOSED: AtomicBool = AtomicBool::new(false);
+
+        fn delayed_return() {
+            START.set(Instant::now()).unwrap();
+            METADATA_READS.set(0);
+            LISTING_OPENS.set(0);
+            ITEM_OPENS.set(0);
+            // Model a synchronous open that cannot observe cancellation.
+            // Keep the real directory handle live until control returns.
+            std::thread::sleep(Duration::from_millis(650));
+            // SAFETY: the hidden window created the test thread's queue.
+            unsafe { PostThreadMessageW(*UI.get().unwrap(), PING, WPARAM(0), LPARAM(0)).unwrap() };
+            std::thread::sleep(Duration::from_millis(1869));
+            assert!(
+                CLOSED.load(Ordering::Acquire),
+                "UI waited on a stalled open"
+            );
+        }
+        fn scan(
+            schedule: Schedule,
+            _: &mut dyn FnMut(Change),
+            stop: &AtomicBool,
+            _: &mut dyn FnMut(u32),
+        ) -> Check<Outcome> {
+            let f = Fixture::create("open-stall");
+            let root = f.handle();
+            AFTER_OPEN.set(Some(delayed_return));
+            let result = cold_with(
+                &root,
+                None,
+                stop,
+                schedule,
+                None,
+                &mut |_| panic!("late count"),
+                |_| panic!("late row"),
+            );
+            assert_eq!(result.err(), Some("scan cancelled"));
+            assert_eq!(
+                (METADATA_READS.get(), LISTING_OPENS.get(), ITEM_OPENS.get()),
+                (0, 0, 0)
+            );
+            drop(root);
+            f.close_and_check();
+            DONE.get().unwrap().send(()).unwrap();
+            Err("scan cancelled")
+        }
+        let (send, wait) = mpsc::channel();
+        DONE.set(send).unwrap();
+        // SAFETY: only our own hidden control. No global input or Explorer.
+        let h = unsafe {
+            let h = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!("open stall test"),
+                WS_POPUP,
+                0,
+                0,
+                1,
+                1,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            UI.set(GetCurrentThreadId()).unwrap();
+            h
+        };
+        let mut keys = 0;
+        let mut sent = None;
+        demo::pump(h, Some((scan, LabLevel::ROOT)), |msg| {
+            if msg.message == PING && msg.hwnd.0.is_null() {
+                let preview = demo::test_preview();
+                assert!(preview.slow_start);
+                assert_eq!(preview.rows, [Size::Pending; 3]);
+                sent = Some(Instant::now());
+                // SAFETY: both messages target the live control on this thread.
+                unsafe {
+                    PostMessageW(Some(h), WM_KEYDOWN, WPARAM(116), LPARAM(0)).unwrap();
+                    PostMessageW(Some(h), WM_KEYDOWN, WPARAM(27), LPARAM(0)).unwrap();
+                }
+                return true;
+            }
+            if msg.hwnd == h && msg.message == WM_KEYDOWN {
+                assert_eq!(msg.wParam.0, [116, 27][keys]);
+                keys += 1;
+            }
+            false
+        })
+        .unwrap();
+        let escape_us = sent.unwrap().elapsed().as_micros();
+        let closed_ms = START.get().unwrap().elapsed().as_millis();
+        assert_eq!(keys, 2);
+        // SAFETY: check the lifetime of the test window we created.
+        assert!(!unsafe { IsWindow(Some(h)) }.as_bool());
+        CLOSED.store(true, Ordering::Release);
+        wait.recv_timeout(Duration::from_secs(8)).unwrap();
+        println!(
+            "LAB_STALL injected_ms=2519 closed_ms={closed_ms} keys_to_close_us={escape_us} slow=true after_cancel_queries=0 rows=0 cleanup=ok"
+        );
+    }
+
+    #[test]
     fn native_initial_confirmation_checks_change_and_cancellation() {
         let f = Fixture::create("anchorcheck");
         let root = f.handle();
         let lab = open(Some(&root), LAB, true).unwrap();
         let parent = for_listing(&lab).unwrap();
         let vol = identify(&parent, true).unwrap().VolumeSerialNumber;
-        for stop_at in [1, 2, 3, 4, 0] {
-            let batch = [0, 1, 2].map(|i| discover(&parent, i, vol, None).unwrap());
+        for stop_at in 0..=10 {
+            let batch = [0, 1, 2].map(|i| discover(&parent, i, vol, None, || Ok(())).unwrap());
             let mut anchors = batch.each_ref().map(|(entry, _)| *entry);
             drop(batch);
             let steps = std::cell::Cell::new(0);
@@ -1851,7 +2013,7 @@ mod tests {
             }
             assert_eq!(LISTING_OPENS.get(), 0);
         }
-        println!("LAB_ANCHOR cancellations=4 changed_stamp=rejected listings=0");
+        println!("LAB_ANCHOR cancellations=10 changed_stamp=rejected listings=0");
     }
 
     #[test]
