@@ -78,6 +78,8 @@ impl Frame {
         buffer.fill(0);
         #[cfg(test)]
         let started = (root && self.first && flat::MEASURE.get()).then(Instant::now);
+        #[cfg(test)]
+        let page_start = profile::stamp();
         // SAFETY: this cursor owns the only enumerator on a synchronous handle.
         let result = unsafe {
             GetFileInformationByHandleEx(
@@ -87,6 +89,8 @@ impl Frame {
                 buffer.len() as u32,
             )
         };
+        #[cfg(test)]
+        profile::page(page_start);
         #[cfg(test)]
         if let Some(started) = started {
             flat::PAGE_TIME.set(Some((buffer.len(), started.elapsed())));
@@ -268,6 +272,8 @@ impl Branch {
                 s.watch.wait(left.as_millis().min(25) as u32)?;
                 left = delay.saturating_sub(started.elapsed());
             }
+            #[cfg(test)]
+            profile::pause(delay, started.elapsed());
         }
         s.boundary()?;
         for ancestor in &self.stack {
@@ -355,6 +361,8 @@ impl Branch {
             s.check()?;
             let current = self.stack.last().ok_or("missing parent")?;
             let parent = &current.handle;
+            #[cfg(test)]
+            let opening = profile::stamp();
             let h = match native_open(Request::Metadata {
                 parent: Some(parent),
                 name,
@@ -363,6 +371,8 @@ impl Branch {
                 Err(DENIED) => return Ok(Step::ChildDenied),
                 other => other?,
             };
+            #[cfg(test)]
+            let opened = opening.map(|start| (start, Instant::now()));
             let entry = observe(&h, entry, s.volume, directory)?;
             s.check()?;
             if directory {
@@ -394,6 +404,12 @@ impl Branch {
             let bytes = stat.AllocationSize as u64;
             if let Some(b) = outline {
                 b.add_file(current.node, bytes)?;
+            }
+            #[cfg(test)]
+            if let Some((start, opened)) = opened {
+                let verified = Instant::now();
+                drop(h);
+                profile::file(start, opened, verified, Instant::now());
             }
             return Ok(Step::Bytes(bytes));
         }
@@ -906,6 +922,9 @@ mod indicators;
 #[cfg(test)]
 #[path = "large.rs"]
 mod large;
+#[cfg(test)]
+#[path = "profile.rs"]
+mod profile;
 #[cfg(test)]
 #[path = "resources.rs"]
 mod resources;

@@ -81,7 +81,18 @@ pub(super) fn run(hosted: bool) {
     let mut refresh = Schedule::default();
     // SAFETY: change only the isolated test thread for these scans.
     unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN).unwrap() };
-    for pass in ["flat_first", "flat_changed"] {
+    // Only the initial pass mutates the fixture afterwards. All five
+    // measurements of the new state start without an application cache.
+    let mut repeats = [[0u128; 5]; 3];
+    let mut clean = 0;
+    for pass in [
+        "flat_first",
+        "flat_changed",
+        "flat_r2",
+        "flat_r3",
+        "flat_r4",
+        "flat_r5",
+    ] {
         TRACE.set(Some(Vec::with_capacity(42)));
         DETAILS.set(Some(Vec::with_capacity(64)));
         MEASURE.set(true);
@@ -89,11 +100,13 @@ pub(super) fn run(hosted: bool) {
         let mut outline = Builder::lab();
         let mut small_us = None;
         let mut resets = 0;
+        let run = profile::Run::begin();
+        let scan_start = run.start;
         let (mut session, rows) = cold(&root, target, Some(&mut outline), |event| match event {
             Some((1, row)) => {
                 assert_eq!(row.size, Size::Complete(small));
                 let ready = mark("small_result").unwrap();
-                small_us = Some(ready.duration_since(meter.start).as_micros());
+                small_us = Some(ready.duration_since(scan_start).as_micros());
             }
             Some((0, _)) => assert!(small_us.is_some()),
             None => {
@@ -104,13 +117,12 @@ pub(super) fn run(hosted: bool) {
             _ => {}
         })
         .unwrap();
-        let scan_us = meter.elapsed().as_micros();
+        let report = run.end(COUNT, resets);
+        let small_before_wide = matches!(session.first_turns, Schedule::Refresh([false, true, _]));
+        let scanned_bytes = expected;
+        let scan_us = report.wall.as_micros();
         let small_us = small_us.unwrap();
         let (bytes, read) = PAGE_TIME.take().unwrap();
-        println!(
-            "LAB_PAGE {pass} attempt=1 request={bytes} ns={}",
-            read.as_nanos()
-        );
         assert_eq!(rows.map(|r| r.visited), [COUNT, 1, 0]);
         assert_eq!(
             rows.map(|r| r.size),
@@ -127,6 +139,45 @@ pub(super) fn run(hosted: bool) {
         );
         let end = mark("cache_return").unwrap();
         let cache_us = end.duration_since(start).as_micros();
+        let snapshot = outline.finish(rows).unwrap();
+        assert_eq!(snapshot.folders().len(), 4);
+        for (folder, count) in snapshot.folders().iter().zip([COUNT + 1, COUNT, 1, 0]) {
+            assert_eq!(folder.files(), count);
+        }
+        assert_eq!(snapshot.folders()[1].direct(), expected);
+        refresh = snapshot.refresh_schedule();
+        drop(snapshot);
+        if pass == "flat_first" {
+            let path = files.path(COUNT - 1);
+            let before = Fixture::allocation(&path);
+            let mut writer = fs::OpenOptions::new().append(true).open(&path).unwrap();
+            writer.write_all(&data).unwrap();
+            drop(writer);
+            assert_eq!(session.watch.wait(2000), Err(super::super::watch::CHANGED));
+            assert_eq!(
+                session.read(|_, _| panic!("stale result")),
+                Err(super::super::watch::CHANGED)
+            );
+            assert_eq!(
+                session.read(|_, _| panic!("revoked session")),
+                Err("session revoked")
+            );
+            let after = Fixture::allocation(&path);
+            assert!(after > before);
+            expected = expected - before + after;
+            drop(session);
+        } else {
+            session.finish(()).unwrap();
+        }
+        meter.finish(pass, 1);
+        if pass == "flat_first" {
+            println!("LAB_FLAT stale=false revoked=true");
+        }
+        report.print(pass);
+        println!(
+            "LAB_PAGE {pass} attempt=1 request={bytes} ns={}",
+            read.as_nanos()
+        );
         for (stage, duration) in DETAILS.take().unwrap() {
             println!("LAB_ROOT {pass} stage={stage} ns={}", duration.as_nanos());
         }
@@ -150,7 +201,6 @@ pub(super) fn run(hosted: bool) {
                 "session", "volume", "lab", "anchors", "watch", "confirm", "roots"
             ]
         );
-        let small_before_wide = matches!(session.first_turns, Schedule::Refresh([false, true, _]));
         let expected_stages = if small_before_wide {
             [
                 "before_small",
@@ -170,7 +220,7 @@ pub(super) fn run(hosted: bool) {
         };
         assert_eq!(scan, expected_stages);
         println!("LAB_PRIORITY {pass} small_before_wide={small_before_wide}");
-        let mut previous = meter.start;
+        let mut previous = scan_start;
         let mut attempt = 1;
         for &(stage, end) in events {
             let us = end.duration_since(previous).as_micros();
@@ -181,43 +231,31 @@ pub(super) fn run(hosted: bool) {
             }
         }
         let ready = last.iter().find(|e| e.0 == "small_result").unwrap().1;
-        assert_eq!(ready.duration_since(meter.start).as_micros(), small_us);
-        let snapshot = outline.finish(rows).unwrap();
-        assert_eq!(snapshot.folders().len(), 4);
-        for (folder, count) in snapshot.folders().iter().zip([COUNT + 1, COUNT, 1, 0]) {
-            assert_eq!(folder.files(), count);
-        }
-        assert_eq!(snapshot.folders()[1].direct(), expected);
-        refresh = snapshot.refresh_schedule();
-        drop(snapshot);
+        assert_eq!(ready.duration_since(scan_start).as_micros(), small_us);
         println!(
-            "LAB_FLAT {pass} files={COUNT} bytes={expected} small_us={small_us} scan_us={scan_us} cache_us={cache_us} resets={resets}"
+            "LAB_FLAT {pass} files={COUNT} bytes={scanned_bytes} small_us={small_us} scan_us={scan_us} cache_us={cache_us} resets={resets}"
         );
-        if pass == "flat_first" {
-            let path = files.path(COUNT - 1);
-            let before = Fixture::allocation(&path);
-            let mut writer = fs::OpenOptions::new().append(true).open(&path).unwrap();
-            writer.write_all(&data).unwrap();
-            drop(writer);
-            assert_eq!(session.watch.wait(2000), Err(super::super::watch::CHANGED));
-            assert_eq!(
-                session.read(|_, _| panic!("stale result")),
-                Err(super::super::watch::CHANGED)
-            );
-            assert_eq!(
-                session.read(|_, _| panic!("revoked session")),
-                Err("session revoked")
-            );
-            let after = Fixture::allocation(&path);
-            assert!(after > before);
-            expected = expected - before + after;
-            println!("LAB_FLAT stale=false revoked=true");
+        // A retry is still logged, but must never contribute to a clean series.
+        if pass != "flat_first" && resets == 0 {
+            for (values, time) in repeats.iter_mut().zip([scan_us, small_us, cache_us]) {
+                values[clean] = time;
+            }
+            clean += 1;
         }
-        drop(session);
-        meter.finish(pass, 1);
+    }
+    if clean == 5 {
+        for (metric, mut values) in ["scan", "small", "cache"].into_iter().zip(repeats) {
+            values.sort_unstable();
+            println!(
+                "LAB_REPEAT metric={metric} n=5 min_us={} median_us={} max_us={}",
+                values[0], values[2], values[4]
+            );
+        }
+    } else {
+        println!("LAB_REPEAT incomplete clean={clean}");
     }
     // Independent session after quiet time, no new writes, no cached rows.
-    // Avoid a third full traversal by cancelling at the first small result.
+    // Avoid another full traversal by cancelling at the first small result.
     std::thread::sleep(Duration::from_secs(2));
     let stop = AtomicBool::new(false);
     let start = Instant::now();
