@@ -418,7 +418,7 @@ impl Reader {
         &mut self,
         shell: &binding::Shell,
         pid: u32,
-        active: &impl Fn() -> Check<()>,
+        active: &dyn Fn() -> Check<()>,
     ) -> Check<Layout> {
         // SAFETY: scoped to the visible Shell view; no desktop search, live
         // element references, input actions or calls to file handlers.
@@ -470,10 +470,12 @@ impl Reader {
         }
     }
 
+    // Share the UIA decoder between overlay and diagnostic captures.
+    // The borrowed guard is synchronous and requires no heap allocation.
     pub fn capture(
         &mut self,
         overlay: bool,
-        active: impl Fn() -> Check<()>,
+        active: &dyn Fn() -> Check<()>,
     ) -> Check<folder_meter::overlay::Frame> {
         // The window can go away while a provider is answering. Never
         // start another capture stage after observing cancellation.
@@ -506,10 +508,10 @@ impl Reader {
             .shell
             .sample(initial.window.0 as isize, initial.pid, overlay, started)?;
         check()?;
-        let a = self.snapshot(&first, initial.pid, &active)?;
+        let a = self.snapshot(&first, initial.pid, active)?;
         binding::bind(&first, &a)?;
         check()?;
-        let b = self.snapshot(&first, initial.pid, &active)?;
+        let b = self.snapshot(&first, initial.pid, active)?;
         check()?;
         let last = self
             .shell
@@ -558,13 +560,13 @@ pub fn measure(level: LabLevel) -> Check<Measurement> {
     // or a new process even when both individual captures look consistent.
     let clock = Instant::now();
     let mut reader = Reader::new(level)?;
-    let first = reader.capture(false, || Ok(()))?;
+    let first = reader.capture(false, &|| Ok(()))?;
     let process = pin_process(first.pid, first.born)?;
     let second_start = clock.elapsed();
     if second_start >= binding::MAX_AGE {
         return Err("initial capture expired");
     }
-    let next = reader.capture(false, || Ok(()))?;
+    let next = reader.capture(false, &|| Ok(()))?;
     // SAFETY: the process object remains owned across both observations.
     if unsafe { WaitForSingleObject(process.0, 0) } != WAIT_TIMEOUT {
         return Err("Explorer process ended");
@@ -683,7 +685,7 @@ mod tests {
         std::thread::spawn(|| {
             let mut reader = super::Reader::new(LabLevel::ROOT).unwrap();
             assert_eq!(
-                reader.capture(true, || Err("cancelled before capture")),
+                reader.capture(true, &|| Err("cancelled before capture")),
                 Err("cancelled before capture")
             );
             assert_eq!(reader.query.searches, 0);

@@ -589,7 +589,7 @@ fn trial(mode: Trial, level: LabLevel, timing: &mut Timing) -> Check<()> {
             // No Shell/UIA reads until the window thread has installed both hooks.
             while let Ok(confirmed) = work.recv() {
                 let start = Instant::now();
-                let frame = reader.capture(true, || capture_active(confirmed));
+                let frame = reader.capture(true, &|| capture_active(confirmed));
                 let failed = frame.is_err();
                 let reply = Capture {
                     frame,
