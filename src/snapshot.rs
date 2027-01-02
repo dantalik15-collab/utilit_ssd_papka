@@ -16,6 +16,7 @@ pub struct Folder {
     direct: u128,
     total: u128,
     files: u32,
+    hard_links: u32,
     depth: u32,
 }
 
@@ -28,6 +29,7 @@ impl Folder {
             direct: 0,
             total: 0,
             files: 0,
+            hard_links: 0,
             depth,
         }
     }
@@ -44,6 +46,10 @@ impl Folder {
     /// All accepted files in this subtree, including zero allocation.
     pub fn files(&self) -> u32 {
         self.files
+    }
+    /// Number of names counted in this subtree for files with multiple links.
+    pub fn hard_links(&self) -> u32 {
+        self.hard_links
     }
     pub fn direct(&self) -> u128 {
         self.direct
@@ -136,6 +142,14 @@ impl Builder {
         Ok(())
     }
 
+    pub fn add_hard_link(&mut self, folder: usize, bytes: u64) -> Check<()> {
+        self.add_file(folder, bytes)?;
+        // A successful add_file checked the index and incremented files.
+        // Each counted name is one of those files.
+        self.0[folder].hard_links += 1;
+        Ok(())
+    }
+
     /// One reverse pass, without recursion or a second disk read. Cross-check
     /// the independent branch sums before exposing any row to the UI.
     pub fn finish(self, rows: [Reading; 3]) -> Check<Snapshot> {
@@ -154,10 +168,15 @@ impl Builder {
                 .ok_or("snapshot overflow")?;
             let total = node.total;
             let files = node.files;
+            let hard_links = node.hard_links;
             let (parent, _) = node.parent.ok_or("snapshot parent")?;
             self.0[parent].files = self.0[parent]
                 .files
                 .checked_add(files)
+                .ok_or("snapshot overflow")?;
+            self.0[parent].hard_links = self.0[parent]
+                .hard_links
+                .checked_add(hard_links)
                 .ok_or("snapshot overflow")?;
             self.0[parent].total = self.0[parent]
                 .total
@@ -167,9 +186,12 @@ impl Builder {
         let mut complete = true;
         for (i, r) in rows.iter().enumerate() {
             let sum = self.0[i + 1].total;
-            if r.denied > r.skipped || r.hard_links > r.skipped - r.denied || r.skipped > r.visited
+            if r.denied > r.skipped
+                || r.skipped > r.visited
+                || r.hard_links > r.visited - r.skipped
+                || r.hard_links != self.0[i + 1].hard_links
             {
-                return Err("invalid skip counts");
+                return Err("invalid file counts");
             }
             match r.size {
                 Size::Complete(n) if n == sum && r.skipped == 0 => {}

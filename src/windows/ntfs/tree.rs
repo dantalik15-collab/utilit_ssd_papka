@@ -125,18 +125,49 @@ fn observe(h: &Owned, mut entry: Entry, volume: u64, directory: bool) -> Check<E
     if basic.FileAttributes != entry.attrs {
         return Err("unexpected attributes");
     }
-    if directory {
-        #[cfg(test)]
-        if entry.change != basic.ChangeTime {
-            static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| eprintln!("LAB_DIRECTORY parent time differs from handle"));
-        }
-        entry.change = basic.ChangeTime;
-    } else if basic.ChangeTime != entry.change {
-        return Err("file timestamp changed");
+    #[cfg(test)]
+    if directory && entry.change != basic.ChangeTime {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| eprintln!("LAB_DIRECTORY parent time differs from handle"));
     }
+    // Preserve the live stamp. The single-name file path below also
+    // compares the original listing with both handle observations.
+    entry.change = basic.ChangeTime;
     Ok(entry)
 }
+fn file_allocation(
+    h: &Owned,
+    listed: Entry,
+    entry: Entry,
+    stat: FILE_STANDARD_INFO,
+    check: impl FnOnce() -> Check<()>,
+) -> Check<(u64, bool)> {
+    if stat.Directory != 0
+        || stat.DeletePending != 0
+        || stat.NumberOfLinks == 0
+        || stat.EndOfFile < 0
+        || stat.AllocationSize < 0
+    {
+        return Err("invalid file metadata");
+    }
+    let linked = stat.NumberOfLinks > 1;
+    if linked {
+        // NTFS can leave stale lengths and times in another name's
+        // directory record. Use only the already verified handle.
+        check()?;
+        if info!(h, FileStandardInfo, FILE_STANDARD_INFO) != stat {
+            return Err("file changed");
+        }
+    } else if !listed.matches_file(entry.change, stat.EndOfFile, stat.AllocationSize) {
+        return Err("file changed");
+    }
+    let basic = info!(h, FileBasicInfo, FILE_BASIC_INFO);
+    if basic.ChangeTime != entry.change || basic.FileAttributes != entry.attrs {
+        return Err("file changed");
+    }
+    Ok((stat.AllocationSize as u64, linked))
+}
+
 fn validate_directory(h: &Owned, stamp: Entry, volume: u64) -> Check<()> {
     if observe(h, stamp, volume, true)?.change != stamp.change {
         return Err("directory changed during measurement");
@@ -400,7 +431,8 @@ impl Branch {
             };
             #[cfg(test)]
             let opened = opening.map(|start| (start, Instant::now()));
-            let entry = observe(&h, entry, s.volume, directory)?;
+            let listed = entry;
+            let entry = observe(&h, listed, s.volume, directory)?;
             s.check()?;
             if directory {
                 let listing = match for_listing(&h) {
@@ -416,21 +448,13 @@ impl Branch {
                 return Ok(Step::Enter);
             }
             let stat = info!(h, FileStandardInfo, FILE_STANDARD_INFO);
-            let basic = info!(h, FileBasicInfo, FILE_BASIC_INFO);
-            if stat.Directory != 0
-                || stat.DeletePending != 0
-                || !entry.matches_file(basic.ChangeTime, stat.EndOfFile, stat.AllocationSize)
-                || basic.FileAttributes != entry.attrs
-            {
-                return Err("file changed");
-            }
-            // Hard links outside the watched tree cannot be monitored here.
-            if stat.NumberOfLinks != 1 {
-                return Ok(Step::HardLink);
-            }
-            let bytes = stat.AllocationSize as u64;
+            let (bytes, linked) = file_allocation(&h, listed, entry, stat, || s.check())?;
             if let Some(b) = outline {
-                b.add_file(current.node, bytes)?;
+                if linked {
+                    b.add_hard_link(current.node, bytes)?;
+                } else {
+                    b.add_file(current.node, bytes)?;
+                }
             }
             #[cfg(test)]
             if let Some((start, opened)) = opened {
@@ -438,7 +462,11 @@ impl Branch {
                 drop(h);
                 profile::file(start, opened, verified, Instant::now());
             }
-            return Ok(Step::Bytes(bytes));
+            return Ok(if linked {
+                Step::HardLink(bytes)
+            } else {
+                Step::Bytes(bytes)
+            });
         }
     }
 }
@@ -962,13 +990,19 @@ fn scan_lab(
         let text = match r.size {
             Size::Complete(n) => format!("{} ({n} B)", format_bytes(n, Language::Ru)),
             Size::Partial(n) => format!(
-                "частично, учтено {n} Б, пропусков {}, нет доступа {}, жёстких ссылок {}",
-                r.skipped, r.denied, r.hard_links
+                "частично, учтено {n} Б, пропусков {}, нет доступа {}",
+                r.skipped, r.denied
             ),
             Size::Denied => "нет доступа".into(),
             _ => String::from("лимит"),
         };
         println!("+{:?}  {}  {text}", started.elapsed(), NAMES[i]);
+        if r.hard_links != 0 {
+            println!(
+                "Имен файлов с жёсткими ссылками учтено отдельно — {}",
+                r.hard_links
+            );
+        }
     })?;
     finish_scan(session, rows, output)
 }
@@ -984,9 +1018,12 @@ fn finish_scan(
     }
     // read_into already re-opened every root by name. A second lookup is
     // diagnostic only. Never fall back to a scan on a missing cache entry.
-    if matches!(output, Output::CacheProbe)
-        && rows.iter().all(|r| matches!(r.size, Size::Complete(_)))
-    {
+    if rows.iter().any(|r| r.hard_links != 0) {
+        println!(
+            "Каждое имя учтено отдельно. Объём освобождаемого места может быть меньше. Кэш отключён."
+        );
+    }
+    if matches!(output, Output::CacheProbe) && Cache::eligible(&rows) {
         let now = Instant::now();
         if session.cached()? != Some(rows) {
             return Err("cache mismatch");
@@ -2713,20 +2750,103 @@ mod tests {
     }
 
     #[test]
-    fn native_extra_link_is_partial_and_never_cached() {
-        let mut f = Fixture::create("link");
-        let original = f.branch(0).join("file.bin");
-        let alias = f.branch(0).join("link.bin");
-        f.write(original.clone(), 4096);
-        fs::hard_link(original, &alias).unwrap();
-        f.files.push(alias);
-        let root = f.handle();
-        let mut session = Session::start(&root, None, &UNINTERRUPTED).unwrap();
-        for _ in 0..2 {
-            let (rows, hit) = session.read(|_, _| {}).unwrap();
-            assert!(!hit);
-            assert_eq!(rows[0].size, Size::Partial(0));
-            assert_eq!(rows[0].skipped, 2);
+    fn native_link_names_counted_across_folders_and_refreshed_after_external_write() {
+        let mut f = Fixture::create("links");
+        let original = f.branch(0).join("item-file.bin");
+        let before = f.write(original.clone(), 8192);
+        let nested = f.dir(&f.branch(0), "nested");
+        let outside = f.root.join("outside.bin");
+        for path in [
+            nested.join("item-alias.bin"),
+            f.branch(1).join("item-other.bin"),
+            outside.clone(),
+        ] {
+            fs::hard_link(&original, &path).unwrap();
+            f.files.push(path);
         }
+        let mut size = before;
+        for pass in 0..2 {
+            if pass == 1 {
+                let mut writer = OpenOptions::new().append(true).open(&outside).unwrap();
+                writer.write_all(&[7; 65536]).unwrap();
+                drop(writer);
+                size = Fixture::allocation(&outside);
+                assert!(size > before);
+            }
+            let root = f.handle();
+            let mut outline = Builder::lab();
+            ITEM_OPENS.set(0);
+            let (mut session, rows) = cold(&root, None, Some(&mut outline), |event| {
+                if event.is_none() {
+                    ITEM_OPENS.set(0);
+                }
+            })
+            .unwrap();
+            assert_eq!(
+                rows.map(|r| r.size),
+                [size * 2, size, 0].map(Size::Complete)
+            );
+            assert_eq!(rows.map(|r| r.hard_links), [2, 1, 0]);
+            assert_eq!(rows.map(|r| r.skipped), [0; 3]);
+            assert_eq!(session.cached().unwrap(), None);
+            let snapshot = outline.finish(rows).unwrap();
+            assert_eq!(snapshot.folders()[0].files(), 3);
+            assert_eq!(snapshot.folders()[0].hard_links(), 3);
+            assert_eq!(snapshot.folders()[0].total(), size * 3);
+            assert_eq!(snapshot.folders()[1].direct(), size);
+            assert_eq!(ITEM_OPENS.get(), 3);
+            finish_scan(session, rows, Output::CacheProbe).unwrap();
+            println!(
+                "LAB_LINK pass={pass} allocation={size} counted=3 total={} cache=false",
+                size * 3
+            );
+        }
+        f.close_and_check();
+    }
+
+    #[test]
+    fn native_link_rechecks_live_metadata_and_keeps_single_name_strict() {
+        let mut f = Fixture::create("link-stamp");
+        let original = f.branch(0).join("one.bin");
+        let external = f.root.join("outside.bin");
+        let size = f.write(original.clone(), 8192);
+        fs::hard_link(&original, &external).unwrap();
+        f.files.push(external.clone());
+        let root = f.handle();
+        let session = Session::start(&root, None, &UNINTERRUPTED).unwrap();
+        let parent = for_listing(session.confirmed[0].as_ref().unwrap()).unwrap();
+        let mut listed = lookup(&parent, "one.bin", false).unwrap();
+        listed.allocated = 0;
+        listed.logical = 0;
+        listed.change = 0;
+        let h = open(Some(&parent), "one.bin", false).unwrap();
+        let live = observe(&h, listed, session.volume, false).unwrap();
+        let stat =
+            (|| -> Check<_> { Ok(info!(h, FileStandardInfo, FILE_STANDARD_INFO)) })().unwrap();
+        let verify = |st| file_allocation(&h, listed, live, st, || Ok(()));
+        assert_eq!(verify(stat), Ok((size as u64, true)));
+        assert_eq!(
+            file_allocation(&h, listed, live, stat, || Err("scan cancelled")),
+            Err("scan cancelled")
+        );
+        for links in [0, 1, 3] {
+            assert!(
+                verify(FILE_STANDARD_INFO {
+                    NumberOfLinks: links,
+                    ..stat
+                })
+                .is_err()
+            );
+        }
+        let mut changed = live;
+        changed.change = changed.change.wrapping_add(1);
+        assert!(file_allocation(&h, listed, changed, stat, || Ok(())).is_err());
+        let mut writer = OpenOptions::new().append(true).open(external).unwrap();
+        writer.write_all(&[7; 65536]).unwrap();
+        drop(writer);
+        assert_eq!(verify(stat), Err("file changed"));
+        println!(
+            "LAB_LINK stale_index=handled changed_handle=blocked invalid_count=blocked cancel=blocked"
+        );
     }
 }

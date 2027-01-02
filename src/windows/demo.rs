@@ -94,10 +94,7 @@ impl Notice {
         let details = rows.map(|r| match r.size {
             Size::Complete(n) => format!("Полностью измерено   ·   {n} Б"),
             Size::Partial(n) => {
-                let other = r
-                    .skipped
-                    .saturating_sub(r.denied)
-                    .saturating_sub(r.hard_links);
+                let other = r.skipped.saturating_sub(r.denied);
                 let mut line = if n == 0 {
                     "Частично".into()
                 } else {
@@ -105,9 +102,6 @@ impl Notice {
                 };
                 if r.denied != 0 {
                     line.push_str(&format!("  ·  Нет доступа {}", r.denied));
-                }
-                if r.hard_links != 0 {
-                    line.push_str(&format!("  ·  Жёсткие ссылки {}", r.hard_links));
                 }
                 if other != 0 {
                     line.push_str(&format!("  ·  Исключено {}", other));
@@ -125,7 +119,13 @@ impl Notice {
             ),
             data: Prepared { level, labels },
             details,
-            hint: if scaled {
+            hint: if rows.iter().any(|r| r.hard_links != 0) {
+                if scaled {
+                    "≈ Доли полных папок  ·  Жёсткие ссылки учтены по именам  ·  F5"
+                } else {
+                    "Жёсткие ссылки учтены по именам  ·  F5 обновить"
+                }
+            } else if scaled {
                 "≈ Доли среди полностью измеренных папок   ·   ↑ ↓   ·   F5 повторить"
             } else {
                 "Сравнение недоступно   ·   ↑ ↓ подробности   ·   F5 повторить"
@@ -667,7 +667,11 @@ impl Canvas {
             }
             self.text(
                 hint,
-                "Enter открыть   ·   Backspace назад   ·   S размер   ·   F5 обновить",
+                if folder.hard_links() > 0 {
+                    "Жёсткие ссылки учтены по именам  ·  F5 обновить"
+                } else {
+                    "Enter открыть   ·   Backspace назад   ·   S размер   ·   F5 обновить"
+                },
                 muted,
                 14,
                 false,

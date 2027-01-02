@@ -9,7 +9,8 @@ pub enum Step {
     Bytes(u64),
     Enter,
     Skip,
-    HardLink,
+    /// Count this name once. Other names may be outside the watch.
+    HardLink(u64),
     ChildDenied,
     RootDenied,
     /// Only a confirmed end of enumeration can produce a complete size.
@@ -23,6 +24,7 @@ pub struct Reading {
     pub visited: u32,
     pub skipped: u32,
     pub denied: u32,
+    /// Counted names of multiply linked files, never a subset of skipped.
     pub hard_links: u32,
 }
 impl Default for Reading {
@@ -154,15 +156,12 @@ pub fn run_with<const N: usize, E>(
                 _ => {
                     row.visited += 1;
                     match step {
-                        Step::Bytes(n) => {
+                        Step::Bytes(n) | Step::HardLink(n) => {
                             // The entry cap also bounds the sum below 2^81.
                             bytes[index] += u128::from(n);
+                            row.hard_links += u32::from(matches!(step, Step::HardLink(_)));
                         }
                         Step::Skip => row.skipped += 1,
-                        Step::HardLink => {
-                            row.hard_links += 1;
-                            row.skipped += 1;
-                        }
                         Step::ChildDenied => {
                             row.denied += 1;
                             row.skipped += 1;
@@ -189,16 +188,17 @@ pub struct Cache<const N: usize> {
     saved: Option<(Duration, [Reading; N])>,
 }
 impl<const N: usize> Cache<N> {
+    pub fn eligible(rows: &[Reading; N]) -> bool {
+        // An external alias can change without notifying the watched tree.
+        rows.iter().all(|r| {
+            matches!(r.size, Size::Complete(_))
+                && r.skipped == 0
+                && r.denied == 0
+                && r.hard_links == 0
+        })
+    }
     pub fn save(&mut self, started: Duration, rows: [Reading; N]) {
-        self.saved = rows
-            .iter()
-            .all(|r| {
-                matches!(r.size, Size::Complete(_))
-                    && r.skipped == 0
-                    && r.denied == 0
-                    && r.hard_links == 0
-            })
-            .then_some((started, rows));
+        self.saved = Self::eligible(&rows).then_some((started, rows));
     }
     pub fn get(&mut self, now: Duration, still_valid: bool) -> Option<[Reading; N]> {
         let (start, rows) = self.saved?;

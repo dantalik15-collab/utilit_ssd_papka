@@ -365,7 +365,7 @@ fn summary_never_turns_skips_into_zero_or_full_width() {
     let mut rows = complete([0, 8192, 2048]);
     rows[0] = Reading {
         size: Size::Partial(0),
-        skipped: 3,
+        skipped: 2,
         visited: 3,
         denied: 1,
         hard_links: 1,
@@ -374,7 +374,8 @@ fn summary_never_turns_skips_into_zero_or_full_width() {
     assert_eq!(n.data.labels[0], "Частично");
     assert!(!n.details[0].contains("0 Б"));
     assert!(n.details[0].contains("Нет доступа 1"));
-    assert!(n.details[0].contains("Жёсткие ссылки 1"));
+    assert!(n.hint.contains("Жёсткие ссылки учтены по именам"));
+    assert!(n.hint.starts_with('≈'));
     assert!(n.details[0].contains("Исключено 1"));
     assert!(n.data.level.bar(0, 100).is_none());
     let bar = n.data.level.bar(1, 100).unwrap();

@@ -78,7 +78,7 @@ fn summary_validates_local_sums_even_when_another_root_is_denied() {
         visited: 2,
         skipped: 2,
         denied: 1,
-        hard_links: 1,
+        hard_links: 0,
     };
     r[1].size = Size::Denied;
     assert!(matches!(
@@ -166,4 +166,52 @@ fn repeated_names_keep_independent_depth_and_totals_on_return() {
         assert_eq!(node.total(), if depth == 1 { 131_072 } else { 0 });
     }
     assert_eq!(snapshot.child_bar(2, 2, 112).unwrap().pixels, 112);
+}
+
+#[test]
+fn link_names_propagate_to_ancestors_but_not_to_live_indicators() {
+    use folder_meter::lab::{IndicatorSource, LabLevel};
+    let mut b = Builder::lab();
+    let inner = b.enter(1, &name("sub")).unwrap();
+    b.add_hard_link(inner, 4096).unwrap();
+    b.add_hard_link(1, 4096).unwrap();
+    b.add_file(2, 8192).unwrap();
+    let mut r = rows(8192, 8192);
+    r[0].visited = 3;
+    r[0].hard_links = 2;
+    r[1].visited = 1;
+    let snapshot = b.finish(r).unwrap();
+    let f = snapshot.folders();
+    assert_eq!(
+        (f[0].files(), f[0].hard_links(), f[0].total()),
+        (3, 2, 16384)
+    );
+    assert_eq!(
+        (f[1].hard_links(), f[inner].hard_links(), f[2].hard_links()),
+        (2, 1, 0)
+    );
+    assert_eq!(snapshot.child_bar(0, 0, 100).unwrap().pixels, 50);
+    assert!(
+        IndicatorSource::Snapshot(LabLevel::ROOT, &snapshot)
+            .bind(LabLevel::ROOT)
+            .is_err()
+    );
+    assert!(IndicatorSource::Roots(&r).bind(LabLevel::ROOT).is_err());
+}
+
+#[test]
+fn link_counts_must_match_even_for_resident_or_partial_files() {
+    for (count, visited, ok) in [(0, 2, false), (1, 1, false), (1, 2, true), (2, 3, false)] {
+        let mut b = Builder::lab();
+        b.add_hard_link(1, 0).unwrap();
+        let mut r = rows(0, 0);
+        r[0] = Reading {
+            size: Size::Partial(0),
+            visited,
+            skipped: 1,
+            denied: 1,
+            hard_links: count,
+        };
+        assert_eq!(b.finish_report(r).is_ok(), ok);
+    }
 }

@@ -129,7 +129,7 @@ fn cache_is_bounded_by_original_start_and_revocation_is_final() {
 
 #[test]
 fn inaccessible_children_are_neither_empty_nor_cacheable() {
-    let mut steps = [Skip, ChildDenied, HardLink, End].into_iter();
+    let mut steps = [Skip, ChildDenied, HardLink(4096), End].into_iter();
     let result = scan::run::<3, ()>(
         || Ok(()),
         |slot| {
@@ -144,11 +144,11 @@ fn inaccessible_children_are_neither_empty_nor_cacheable() {
     .unwrap();
     assert_eq!(
         result.map(|r| r.size),
-        [Size::Partial(0), Size::Denied, Size::Complete(0)]
+        [Size::Partial(4096), Size::Denied, Size::Complete(0)]
     );
     assert_eq!(
         (result[0].skipped, result[0].denied, result[0].hard_links),
-        (3, 1, 1)
+        (2, 1, 1)
     );
     let mut cache = Cache::default();
     cache.save(Duration::ZERO, result);
@@ -643,4 +643,43 @@ fn discovery_needs_two_delays_and_never_uses_a_size_guess() {
             [Size::Complete(100), Size::Partial(0), Size::Complete(102)]
         );
     }
+}
+
+#[test]
+fn linked_names_each_contribute_but_cannot_replace_the_watched_cache() {
+    let mut steps = [
+        HardLink(0),
+        HardLink(u64::MAX),
+        HardLink(u64::MAX),
+        Bytes(1),
+        End,
+    ]
+    .into_iter();
+    let rows = scan::run::<3, ()>(
+        || Ok(()),
+        |slot| {
+            Ok(if slot == 1 {
+                steps.next().unwrap()
+            } else {
+                End
+            })
+        },
+        |_, _| {},
+    )
+    .unwrap();
+    assert_eq!(
+        rows[1],
+        Reading {
+            size: Size::Complete(2 * u128::from(u64::MAX) + 1),
+            visited: 4,
+            skipped: 0,
+            denied: 0,
+            hard_links: 3
+        }
+    );
+    let mut cache = Cache::default();
+    cache.save(Duration::ZERO, [rows[0]; 3]);
+    assert!(cache.get(Duration::ZERO, true).is_some());
+    cache.save(Duration::ZERO, rows);
+    assert_eq!(cache.get(Duration::ZERO, true), None);
 }

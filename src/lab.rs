@@ -183,6 +183,11 @@ impl IndicatorSource<'_> {
             Self::Example(level) if level == target => level.examples(),
             Self::Delivered(packet) => packet.for_level(target)?,
             Self::Snapshot(level, snapshot) if level == target => {
+                // Like Roots, don't pass a point-in-time-only measurement
+                // to the live layer experiment.
+                if snapshot.folders()[0].hard_links() != 0 {
+                    return Err("unwatched aliases");
+                }
                 let (_, ids) = level.resolve(snapshot)?;
                 ids.map(|id| snapshot.folders()[id].total())
             }
