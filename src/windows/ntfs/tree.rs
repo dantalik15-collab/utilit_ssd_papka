@@ -333,7 +333,7 @@ impl Branch {
         &mut self,
         s: &Session<'_>,
         outline: Option<&mut Builder>,
-        directories_only: bool,
+        discovery: bool,
         initial: Option<Schedule>,
     ) -> Check<Step> {
         let mut name_buf = [0u16; 255];
@@ -345,7 +345,7 @@ impl Branch {
             // The scheduler already checked the watch on entry. Parsing a
             // buffered record is local. Check again before any child open.
             // Discovery does not use the scheduler and keeps its own check.
-            let check = directories_only || refill;
+            let check = discovery || refill;
             #[cfg(test)]
             let check = check || siblings::LEGACY.get();
             if check {
@@ -402,7 +402,11 @@ impl Branch {
             if entry.allocated < 0 || entry.logical < 0 || entry.id == [0; 16] {
                 return Err("invalid metadata");
             }
-            if (directories_only && !directory) || !entry.allowed(directory) {
+            // After a disrupted attempt, touch only directories and names
+            // of the one file whose metadata may have triggered a signal.
+            if (discovery && !directory && s.alias_hint.get() != Some(entry.id))
+                || !entry.allowed(directory)
+            {
                 return Ok(Step::Skip);
             }
             if directory {
@@ -433,6 +437,10 @@ impl Branch {
             let opened = opening.map(|start| (start, Instant::now()));
             let listed = entry;
             let entry = observe(&h, listed, s.volume, directory)?;
+            if !directory && !discovery {
+                // A notification can arrive before NumberOfLinks is known.
+                s.alias_hint.set(Some(entry.id));
+            }
             s.check()?;
             if directory {
                 let listing = match for_listing(&h) {
@@ -447,7 +455,15 @@ impl Branch {
                     .push(Frame::new(listing, entry, node, self.spare.take()));
                 return Ok(Step::Enter);
             }
+            if discovery {
+                // NTFS may update a stale name on open/close. Never publish
+                // measurements or construct a snapshot under the retry watch.
+                return Ok(Step::Skip);
+            }
             let stat = info!(h, FileStandardInfo, FILE_STANDARD_INFO);
+            if stat.NumberOfLinks == 1 {
+                s.alias_hint.set(None);
+            }
             let (bytes, linked) = file_allocation(&h, listed, entry, stat, || s.check())?;
             if let Some(b) = outline {
                 if linked {
@@ -499,6 +515,9 @@ struct Session<'a> {
     target: Option<Volume>,
     cache: Option<Cache<3>>,
     entered_directory: bool,
+    // Only a filter during the bounded preparation of a fresh attempt.
+    // Always perform the regular relative open and identity checks.
+    alias_hint: std::cell::Cell<Option<[u8; 16]>>,
 }
 impl<'a> Session<'a> {
     #[cfg(test)]
@@ -597,6 +616,7 @@ impl<'a> Session<'a> {
             target,
             cache: Some(Cache::default()),
             entered_directory: false,
+            alias_hint: std::cell::Cell::new(None),
         };
         s.boundary()?;
         #[cfg(test)]
@@ -899,7 +919,7 @@ fn scan_session<'a>(
                 }
                 emit(None);
                 let pause = Instant::now();
-                if pass == 1 && session.entered_directory {
+                if pass == 1 && (session.entered_directory || session.alias_hint.get().is_some()) {
                     session.prepare_retry(pause)?;
                 } else {
                     drop(session);
@@ -2776,8 +2796,10 @@ mod tests {
             let root = f.handle();
             let mut outline = Builder::lab();
             ITEM_OPENS.set(0);
+            let mut resets = 0;
             let (mut session, rows) = cold(&root, None, Some(&mut outline), |event| {
                 if event.is_none() {
+                    resets += 1;
                     ITEM_OPENS.set(0);
                 }
             })
@@ -2794,10 +2816,12 @@ mod tests {
             assert_eq!(snapshot.folders()[0].hard_links(), 3);
             assert_eq!(snapshot.folders()[0].total(), size * 3);
             assert_eq!(snapshot.folders()[1].direct(), size);
-            assert_eq!(ITEM_OPENS.get(), 3);
+            // The first reset may additionally prepare up to three names.
+            let opens = ITEM_OPENS.get();
+            assert!((3..=if resets == 1 { 6 } else { 3 }).contains(&opens));
             finish_scan(session, rows, Output::CacheProbe).unwrap();
             println!(
-                "LAB_LINK pass={pass} allocation={size} counted=3 total={} cache=false",
+                "LAB_LINK pass={pass} allocation={size} counted=3 total={} cache=false resets={resets} opens_after_reset={opens}",
                 size * 3
             );
         }
@@ -2805,9 +2829,30 @@ mod tests {
     }
 
     #[test]
+    fn native_link_retry_checks_only_matching_names_and_discards_all_results() {
+        let mut f = Fixture::create("link-retry");
+        let original = f.branch(0).join("item-a");
+        f.write(original.clone(), 8192);
+        let alias = f.branch(2).join("item-b");
+        fs::hard_link(&original, &alias).unwrap();
+        f.files.push(alias);
+        f.write(f.branch(1).join("item-unrelated"), 4096);
+        let root = f.handle();
+        let session = Session::start(&root, None, &UNINTERRUPTED).unwrap();
+        let parent = for_listing(session.confirmed[0].as_ref().unwrap()).unwrap();
+        let entry = lookup(&parent, "item-a", false).unwrap();
+        drop(parent);
+        session.alias_hint.set(Some(entry.id));
+        ITEM_OPENS.set(0);
+        session.prepare_retry(Instant::now()).unwrap();
+        assert_eq!(ITEM_OPENS.get(), 2);
+        println!("LAB_LINK discovery=2 unrelated=0");
+    }
+
+    #[test]
     fn native_link_rechecks_live_metadata_and_keeps_single_name_strict() {
         let mut f = Fixture::create("link-stamp");
-        let original = f.branch(0).join("one.bin");
+        let original = f.branch(0).join(SAMPLE);
         let external = f.root.join("outside.bin");
         let size = f.write(original.clone(), 8192);
         fs::hard_link(&original, &external).unwrap();
@@ -2815,11 +2860,11 @@ mod tests {
         let root = f.handle();
         let session = Session::start(&root, None, &UNINTERRUPTED).unwrap();
         let parent = for_listing(session.confirmed[0].as_ref().unwrap()).unwrap();
-        let mut listed = lookup(&parent, "one.bin", false).unwrap();
+        let mut listed = lookup(&parent, SAMPLE, false).unwrap();
         listed.allocated = 0;
         listed.logical = 0;
         listed.change = 0;
-        let h = open(Some(&parent), "one.bin", false).unwrap();
+        let h = open(Some(&parent), SAMPLE, false).unwrap();
         let live = observe(&h, listed, session.volume, false).unwrap();
         let stat =
             (|| -> Check<_> { Ok(info!(h, FileStandardInfo, FILE_STANDARD_INFO)) })().unwrap();
